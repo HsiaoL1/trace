@@ -448,12 +448,16 @@ func (la *LogAggregator) rotateFileLocked() error {
 
 // cleanupOldFiles 清理旧文件
 func (la *LogAggregator) cleanupOldFiles() error {
-	// 删除一周前的文件
+	// 删除一周前的文件（包括已压缩的 .log.gz）
 	cutoffTime := time.Now().AddDate(0, 0, -7)
 
-	files, err := filepath.Glob(filepath.Join(la.outputDir, la.serviceName+"_*.log"))
-	if err != nil {
-		return err
+	var files []string
+	for _, pattern := range []string{la.serviceName + "_*.log", la.serviceName + "_*.log.gz"} {
+		matched, err := filepath.Glob(filepath.Join(la.outputDir, pattern))
+		if err != nil {
+			return err
+		}
+		files = append(files, matched...)
 	}
 
 	for _, file := range files {
@@ -759,6 +763,11 @@ func queryWithIndex(query LogQuery, logDir string, aggregator *LogAggregator) ([
 	prefix := []byte(condition + "\x00")
 	var entries []LogEntry
 
+	matcher, err := newQueryMatcher(query)
+	if err != nil {
+		return nil, 0, err
+	}
+
 	aggregator.indexMutex.RLock()
 	defer aggregator.indexMutex.RUnlock()
 	if aggregator.indexDB == nil {
@@ -766,7 +775,8 @@ func queryWithIndex(query LogQuery, logDir string, aggregator *LogAggregator) ([
 	}
 
 	// 前缀扫描该条件下的所有索引条目
-	err := aggregator.indexDB.View(func(tx *bbolt.Tx) error {
+	hasReadError := false
+	err = aggregator.indexDB.View(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(bucketName))
 		if bucket == nil {
 			return fmt.Errorf("索引桶不存在")
@@ -786,13 +796,14 @@ func queryWithIndex(query LogQuery, logDir string, aggregator *LogAggregator) ([
 				continue
 			}
 
-			// 从文件中读取日志条目
+			// 从文件中读取日志条目，文件已被压缩/清理时回退到全量扫描
 			entry, err := readLogEntry(filepath.Join(logDir, fileID+".log"), offset)
 			if err != nil {
+				hasReadError = true
 				continue
 			}
 
-			if !matchesQuery(entry, query) {
+			if !matcher.matches(entry) {
 				continue
 			}
 			entries = append(entries, entry)
@@ -801,6 +812,9 @@ func queryWithIndex(query LogQuery, logDir string, aggregator *LogAggregator) ([
 	})
 	if err != nil {
 		return nil, 0, err
+	}
+	if hasReadError {
+		return nil, 0, errors.New("部分索引对应文件不可读，回退文件扫描")
 	}
 
 	total := len(entries)
@@ -819,6 +833,102 @@ func queryWithIndex(query LogQuery, logDir string, aggregator *LogAggregator) ([
 	return entries, total, nil
 }
 
+// maxLogLineSize 单行日志最大长度，避免长日志触发 Scanner 默认 64KB 限制
+const maxLogLineSize = 16 * 1024 * 1024
+
+// gzipReadCloser 同时关闭 gzip.Reader 与底层文件
+type gzipReadCloser struct {
+	io.Reader
+	gz   *gzip.Reader
+	file *os.File
+}
+
+func (g *gzipReadCloser) Close() error {
+	err := g.gz.Close()
+	if closeErr := g.file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// openLogFile 打开普通日志文件或 .gz 压缩日志文件
+func openLogFile(filePath string) (io.ReadCloser, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasSuffix(filePath, ".gz") {
+		return file, nil
+	}
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return &gzipReadCloser{Reader: gz, gz: gz, file: file}, nil
+}
+
+// queryMatcher 预编译查询条件，避免对每条日志重复编译正则
+type queryMatcher struct {
+	query LogQuery
+	regex *regexp.Regexp
+}
+
+func newQueryMatcher(query LogQuery) (*queryMatcher, error) {
+	matcher := &queryMatcher{query: query}
+	if query.Message != "" {
+		re, err := regexp.Compile(query.Message)
+		if err != nil {
+			return nil, fmt.Errorf("无效的消息正则表达式: %w", err)
+		}
+		matcher.regex = re
+	}
+	return matcher, nil
+}
+
+// matches 检查日志条目是否匹配查询条件
+func (m *queryMatcher) matches(entry LogEntry) bool {
+	query := m.query
+
+	if query.TraceID != "" && entry.TraceID != query.TraceID {
+		return false
+	}
+	if query.SpanID != "" && entry.SpanID != query.SpanID {
+		return false
+	}
+	if query.Level != "" && !strings.EqualFold(entry.Level, query.Level) {
+		return false
+	}
+	if query.Service != "" && entry.Service != query.Service {
+		return false
+	}
+	if m.regex != nil && !m.regex.MatchString(entry.Message) {
+		return false
+	}
+	if !query.StartTime.IsZero() || !query.EndTime.IsZero() {
+		entryTime, err := time.Parse(time.RFC3339, entry.Timestamp)
+		if err != nil {
+			return false
+		}
+		if !query.StartTime.IsZero() && entryTime.Before(query.StartTime) {
+			return false
+		}
+		if !query.EndTime.IsZero() && entryTime.After(query.EndTime) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesQuery 检查日志条目是否匹配查询条件（单条兼容函数）
+func matchesQuery(entry LogEntry, query LogQuery) bool {
+	matcher, err := newQueryMatcher(query)
+	if err != nil {
+		return false
+	}
+	return matcher.matches(entry)
+}
+
 // readLogEntry 从文件中读取指定偏移量的日志条目
 func readLogEntry(filepath string, offset int64) (LogEntry, error) {
 	file, err := os.Open(filepath)
@@ -835,6 +945,7 @@ func readLogEntry(filepath string, offset int64) (LogEntry, error) {
 
 	// 读取一行
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), maxLogLineSize)
 	if scanner.Scan() {
 		var entry LogEntry
 		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
@@ -854,26 +965,44 @@ func queryWithFileScan(query LogQuery, logDir string) (*LogQueryResult, error) {
 		Offset:  query.Offset,
 	}
 
-	// 获取所有日志文件
-	files, err := filepath.Glob(filepath.Join(logDir, "*.log"))
+	matcher, err := newQueryMatcher(query)
 	if err != nil {
-		return nil, fmt.Errorf("获取日志文件失败: %v", err)
+		return nil, err
 	}
 
-	// 按时间排序文件（最新的在前）
-	sort.Slice(files, func(i, j int) bool {
-		statI, _ := os.Stat(files[i])
-		statJ, _ := os.Stat(files[j])
-		return statI.ModTime().After(statJ.ModTime())
+	// 获取所有日志文件（包括已压缩的 .gz 文件）
+	var files []string
+	for _, pattern := range []string{"*.log", "*.log.gz"} {
+		matched, err := filepath.Glob(filepath.Join(logDir, pattern))
+		if err != nil {
+			return nil, fmt.Errorf("获取日志文件失败: %v", err)
+		}
+		files = append(files, matched...)
+	}
+
+	// 按时间排序文件（最新的在前），预先获取文件信息避免 Stat 失败导致 panic
+	type logFileInfo struct {
+		path    string
+		modTime time.Time
+	}
+	fileInfos := make([]logFileInfo, 0, len(files))
+	for _, file := range files {
+		stat, err := os.Stat(file)
+		if err != nil {
+			continue
+		}
+		fileInfos = append(fileInfos, logFileInfo{path: file, modTime: stat.ModTime()})
+	}
+	sort.Slice(fileInfos, func(i, j int) bool {
+		return fileInfos[i].modTime.After(fileInfos[j].modTime)
 	})
 
 	// 遍历文件进行查询
-	for _, file := range files {
-		entries, err := queryFile(file, query)
+	for _, info := range fileInfos {
+		entries, err := queryFile(info.path, matcher)
 		if err != nil {
 			continue // 跳过有问题的文件
 		}
-
 		result.Entries = append(result.Entries, entries...)
 	}
 
@@ -893,16 +1022,17 @@ func queryWithFileScan(query LogQuery, logDir string) (*LogQueryResult, error) {
 	return result, nil
 }
 
-// queryFile 查询单个文件
-func queryFile(filepath string, query LogQuery) ([]LogEntry, error) {
-	file, err := os.Open(filepath)
+// queryFile 查询单个文件（支持 .log 与 .log.gz）
+func queryFile(filePath string, matcher *queryMatcher) ([]LogEntry, error) {
+	reader, err := openLogFile(filePath)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer reader.Close()
 
 	var entries []LogEntry
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), maxLogLineSize)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -916,7 +1046,7 @@ func queryFile(filepath string, query LogQuery) ([]LogEntry, error) {
 		}
 
 		// 应用查询条件
-		if !matchesQuery(entry, query) {
+		if !matcher.matches(entry) {
 			continue
 		}
 
@@ -926,71 +1056,32 @@ func queryFile(filepath string, query LogQuery) ([]LogEntry, error) {
 	return entries, scanner.Err()
 }
 
-// matchesQuery 检查日志条目是否匹配查询条件
-func matchesQuery(entry LogEntry, query LogQuery) bool {
-	// 检查TraceID
-	if query.TraceID != "" && entry.TraceID != query.TraceID {
-		return false
-	}
-
-	// 检查SpanID
-	if query.SpanID != "" && entry.SpanID != query.SpanID {
-		return false
-	}
-
-	// 检查日志级别
-	if query.Level != "" && !strings.EqualFold(entry.Level, query.Level) {
-		return false
-	}
-
-	// 检查服务名
-	if query.Service != "" && entry.Service != query.Service {
-		return false
-	}
-
-	// 检查消息内容
-	if query.Message != "" {
-		matched, _ := regexp.MatchString(query.Message, entry.Message)
-		if !matched {
-			return false
-		}
-	}
-
-	// 检查时间范围
-	if !query.StartTime.IsZero() || !query.EndTime.IsZero() {
-		entryTime, err := time.Parse(time.RFC3339, entry.Timestamp)
+// logFilePaths 返回目录下所有日志文件路径（包括 .gz）
+func logFilePaths(logDir, patternPrefix string) ([]string, error) {
+	var files []string
+	for _, pattern := range []string{patternPrefix + "*.log", patternPrefix + "*.log.gz"} {
+		matched, err := filepath.Glob(filepath.Join(logDir, pattern))
 		if err != nil {
-			return false
+			return nil, err
 		}
-
-		if !query.StartTime.IsZero() && entryTime.Before(query.StartTime) {
-			return false
-		}
-
-		if !query.EndTime.IsZero() && entryTime.After(query.EndTime) {
-			return false
-		}
+		files = append(files, matched...)
 	}
-
-	return true
+	return files, nil
 }
 
 // CleanupOldLogs 清理旧日志文件
 func CleanupOldLogs(logDir string, daysToKeep int) error {
 	cutoffTime := time.Now().AddDate(0, 0, -daysToKeep)
 
-	files, err := filepath.Glob(filepath.Join(logDir, "*.log"))
+	files, err := logFilePaths(logDir, "")
 	if err != nil {
 		return err
 	}
 
-	var deletedCount int
 	for _, file := range files {
 		if stat, err := os.Stat(file); err == nil {
 			if stat.ModTime().Before(cutoffTime) {
-				if err := os.Remove(file); err == nil {
-					deletedCount++
-				}
+				os.Remove(file)
 			}
 		}
 	}
@@ -1000,7 +1091,7 @@ func CleanupOldLogs(logDir string, daysToKeep int) error {
 
 // GetLogStats 获取日志统计信息
 func GetLogStats(logDir string) (map[string]any, error) {
-	files, err := filepath.Glob(filepath.Join(logDir, "*.log"))
+	files, err := logFilePaths(logDir, "")
 	if err != nil {
 		return nil, err
 	}

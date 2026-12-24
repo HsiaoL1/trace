@@ -62,11 +62,11 @@ func basicSpanExample() {
 	// 创建子span
 	_, childSpan := trace.StartSpan(ctx, "child-operation")
 	trace.SetAttribute(childSpan, "step", "data-processing")
-	
+
 	// 模拟错误处理
 	err := fmt.Errorf("模拟错误")
 	trace.RecordError(childSpan, err)
-	
+
 	childSpan.End()
 
 	trace.AddEvent(span, "processing completed")
@@ -93,7 +93,7 @@ func httpServerExample() {
 		ctx, dbSpan := trace.StartSpan(ctx, "database-query")
 		trace.SetAttribute(dbSpan, "db.operation", "SELECT")
 		trace.SetAttribute(dbSpan, "db.table", "users")
-		
+
 		time.Sleep(50 * time.Millisecond) // 模拟数据库延迟
 		dbSpan.End()
 

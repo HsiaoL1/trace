@@ -3,10 +3,12 @@ package logz
 import (
 	"context"
 	"fmt"
+	"html"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,9 +38,10 @@ type Logger interface {
 
 // DefaultLogger 默认日志器实现
 type DefaultLogger struct {
-	logrus *logrus.Logger
-	mutex  sync.RWMutex
-	config *LoggerConfig
+	logrus      *logrus.Logger
+	mutex       sync.RWMutex
+	config      *LoggerConfig
+	ownedCloser io.Closer // 当前由日志器自己打开、需要关闭的文件/轮转写入器
 }
 
 // LoggerConfig 日志器配置
@@ -94,11 +97,18 @@ const (
 
 // 初始化函数
 func init() {
+	level := strings.ToLower(strings.TrimSpace(os.Getenv("TRACE_LOG_LEVEL")))
+	if level == "" {
+		level = LevelInfo
+	}
+	logFile := os.Getenv("TRACE_LOG_FILE")
+
 	// 初始化默认日志器
 	defaultConfig := &LoggerConfig{
-		Level:        LevelInfo,
+		Level:        level,
 		Format:       FormatText,
 		Output:       os.Stdout,
+		FilePath:     logFile,
 		EnableCaller: false,
 	}
 	defaultLogger = NewDefaultLogger(defaultConfig)
@@ -117,6 +127,9 @@ func NewDefaultLogger(config *LoggerConfig) *DefaultLogger {
 			EnableCaller: false,
 		}
 	}
+	if config.Output == nil {
+		config.Output = os.Stdout
+	}
 
 	logger := &DefaultLogger{
 		logrus: logrus.New(),
@@ -132,13 +145,22 @@ func (l *DefaultLogger) applyConfig() {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 
-	l.setLevel(l.config.Level)
-	l.setFormat(l.config.Format)
-	l.logrus.SetOutput(l.config.Output)
+	l.setLevelLocked(l.config.Level)
+	l.setFormatLocked(l.config.Format)
+	output := l.config.Output
+	if output == nil {
+		output = os.Stdout
+	}
+	l.logrus.SetOutput(output)
+	l.config.Output = output
 	l.logrus.SetReportCaller(l.config.EnableCaller)
 
 	if l.config.FilePath != "" {
-		l.setFileOutput(l.config.FilePath)
+		if l.config.RotationConfig != nil && l.config.RotationConfig.Enabled {
+			_ = l.setFileOutputWithRotationLocked(l.config.FilePath, l.config.RotationConfig.MaxSize, l.config.RotationConfig.MaxBackups)
+		} else {
+			_ = l.setFileOutputLocked(l.config.FilePath)
+		}
 	}
 }
 
@@ -151,14 +173,25 @@ func GetDefaultLogger() *DefaultLogger {
 
 // SetDefaultLogger 设置默认日志器
 func SetDefaultLogger(logger *DefaultLogger) {
+	if logger == nil {
+		return
+	}
 	loggerMutex.Lock()
-	defer loggerMutex.Unlock()
+	old := defaultLogger
 	defaultLogger = logger
 	Logrus = logger.logrus // 更新兼容性变量
+	loggerMutex.Unlock()
+
+	// 如果已经初始化了聚合器，为新日志器补挂聚合 Hook
+	if old != logger {
+		if aggregator := GetGlobalAggregator(); aggregator != nil {
+			logger.logrus.AddHook(NewAggregatorHook(aggregator, aggregator.serviceName))
+		}
+	}
 }
 
-// setLevel 设置日志级别（内部方法）
-func (l *DefaultLogger) setLevel(level string) {
+// setLevelLocked 设置日志级别（调用方需持有 mutex）
+func (l *DefaultLogger) setLevelLocked(level string) {
 	switch strings.ToLower(level) {
 	case LevelDebug:
 		l.logrus.SetLevel(logrus.DebugLevel)
@@ -175,16 +208,23 @@ func (l *DefaultLogger) setLevel(level string) {
 	default:
 		l.logrus.SetLevel(logrus.InfoLevel)
 	}
-	l.config.Level = level
+	l.config.Level = strings.ToLower(level)
+}
+
+// setLevel 设置日志级别（内部方法，线程安全）
+func (l *DefaultLogger) setLevel(level string) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.setLevelLocked(level)
 }
 
 // SetLevel 设置日志级别（全局函数，兼容性）
 func SetLevel(level string) {
-	defaultLogger.setLevel(level)
+	GetDefaultLogger().setLevel(level)
 }
 
-// setFormat 设置日志格式（内部方法）
-func (l *DefaultLogger) setFormat(format string) {
+// setFormatLocked 设置日志格式（调用方需持有 mutex）
+func (l *DefaultLogger) setFormatLocked(format string) {
 	callerPrettyfier := func(f *runtime.Frame) (string, string) {
 		filename := filepath.Base(f.File)
 		return "", fmt.Sprintf("%s:%d", filename, f.Line)
@@ -208,21 +248,47 @@ func (l *DefaultLogger) setFormat(format string) {
 	l.config.Format = format
 }
 
+// setFormat 设置日志格式（内部方法，线程安全）
+func (l *DefaultLogger) setFormat(format string) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.setFormatLocked(format)
+}
+
 // SetFormat 设置日志格式（全局函数，兼容性）
 func SetFormat(format string) {
-	defaultLogger.setFormat(format)
+	GetDefaultLogger().setFormat(format)
+}
+
+// closeOwnedLocked 关闭日志器自己打开的输出（调用方需持有 mutex）
+func (l *DefaultLogger) closeOwnedLocked() error {
+	if l.ownedCloser == nil {
+		return nil
+	}
+	err := l.ownedCloser.Close()
+	l.ownedCloser = nil
+	return err
+}
+
+// SetOutput 设置日志输出位置（线程安全）
+func (l *DefaultLogger) SetOutput(output io.Writer) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if output == nil {
+		output = os.Stdout
+	}
+	_ = l.closeOwnedLocked()
+	l.logrus.SetOutput(output)
+	l.config.Output = output
 }
 
 // SetOutput 设置日志输出位置（全局函数，兼容性）
 func SetOutput(output io.Writer) {
-	defaultLogger.mutex.Lock()
-	defer defaultLogger.mutex.Unlock()
-	defaultLogger.logrus.SetOutput(output)
-	defaultLogger.config.Output = output
+	GetDefaultLogger().SetOutput(output)
 }
 
-// setFileOutput 设置日志文件输出（内部方法）
-func (l *DefaultLogger) setFileOutput(filePath string) error {
+// setFileOutputLocked 设置日志文件输出（调用方需持有 mutex）
+func (l *DefaultLogger) setFileOutputLocked(filePath string) error {
 	if filePath == "" {
 		return fmt.Errorf("文件路径不能为空")
 	}
@@ -239,19 +305,33 @@ func (l *DefaultLogger) setFileOutput(filePath string) error {
 		return fmt.Errorf("打开日志文件失败: %w", err)
 	}
 
-	// 设置输出到文件
+	// 先切换输出再关闭旧句柄，避免打开失败时丢失输出
+	old := l.ownedCloser
+	l.ownedCloser = file
 	l.logrus.SetOutput(file)
+	l.config.Output = file
 	l.config.FilePath = filePath
+	l.config.RotationConfig = nil
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
+}
+
+// setFileOutput 设置日志文件输出（内部方法）
+func (l *DefaultLogger) setFileOutput(filePath string) error {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	return l.setFileOutputLocked(filePath)
 }
 
 // SetFileOutput 设置日志文件输出（全局函数，兼容性）
 func SetFileOutput(filePath string) error {
-	return defaultLogger.setFileOutput(filePath)
+	return GetDefaultLogger().setFileOutput(filePath)
 }
 
-// SetFileOutputWithRotation 设置日志文件输出（带轮转）
-func SetFileOutputWithRotation(filePath string, maxSize int64, maxBackups int) error {
+// setFileOutputWithRotationLocked 设置带轮转的日志文件输出（调用方需持有 mutex）
+func (l *DefaultLogger) setFileOutputWithRotationLocked(filePath string, maxSize int64, maxBackups int) error {
 	if maxSize <= 0 {
 		maxSize = 100 * 1024 * 1024 // 100MB
 	}
@@ -259,30 +339,59 @@ func SetFileOutputWithRotation(filePath string, maxSize int64, maxBackups int) e
 		maxBackups = 3
 	}
 
-	defaultLogger.config.RotationConfig = &RotationConfig{
+	writer, err := newRotatingFileWriter(filePath, maxSize, maxBackups)
+	if err != nil {
+		return err
+	}
+
+	old := l.ownedCloser
+	l.ownedCloser = writer
+	l.logrus.SetOutput(writer)
+	l.config.Output = writer
+	l.config.FilePath = filePath
+	l.config.RotationConfig = &RotationConfig{
 		MaxSize:    maxSize,
 		MaxBackups: maxBackups,
 		Enabled:    true,
 	}
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
 
-	// TODO: 这里可以集成 logrotate 或其他轮转库
-	return SetFileOutput(filePath)
+// SetFileOutputWithRotation 设置日志文件输出（带按大小轮转）
+func SetFileOutputWithRotation(filePath string, maxSize int64, maxBackups int) error {
+	logger := GetDefaultLogger()
+	logger.mutex.Lock()
+	defer logger.mutex.Unlock()
+	return logger.setFileOutputWithRotationLocked(filePath, maxSize, maxBackups)
+}
+
+// EnableCaller 启用调用者信息（线程安全）
+func (l *DefaultLogger) EnableCaller() {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.logrus.SetReportCaller(true)
+	l.config.EnableCaller = true
+}
+
+// DisableCaller 禁用调用者信息（线程安全）
+func (l *DefaultLogger) DisableCaller() {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.logrus.SetReportCaller(false)
+	l.config.EnableCaller = false
 }
 
 // EnableCaller 启用调用者信息（全局函数，兼容性）
 func EnableCaller() {
-	defaultLogger.mutex.Lock()
-	defer defaultLogger.mutex.Unlock()
-	defaultLogger.logrus.SetReportCaller(true)
-	defaultLogger.config.EnableCaller = true
+	GetDefaultLogger().EnableCaller()
 }
 
 // DisableCaller 禁用调用者信息（全局函数，兼容性）
 func DisableCaller() {
-	defaultLogger.mutex.Lock()
-	defer defaultLogger.mutex.Unlock()
-	defaultLogger.logrus.SetReportCaller(false)
-	defaultLogger.config.EnableCaller = false
+	GetDefaultLogger().DisableCaller()
 }
 
 // EmailNotifier 邮件通知器
@@ -340,20 +449,50 @@ func (n *EmailNotifier) shouldSendEmail(level string) bool {
 	return true
 }
 
+// sendEmailFunc 可替换的邮件发送函数，便于测试
+var sendEmailFunc = trace.SendEmail
+
+// sendEmailWithTimeout 带超时地发送邮件，避免阻塞日志或退出流程
+func sendEmailWithTimeout(to, subject, body string, timeout time.Duration) error {
+	send := sendEmailFunc
+	done := make(chan error, 1)
+	go func() {
+		done <- send(to, subject, body)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		return fmt.Errorf("发送邮件超时")
+	}
+}
+
+// findExternalCaller 查找日志库外部的调用位置，跳过 logz 内部栈帧
+func findExternalCaller() string {
+	pcs := make([]uintptr, 16)
+	n := runtime.Callers(2, pcs)
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if !strings.Contains(frame.Function, "github.com/HsiaoL1/trace/logz.") {
+			return fmt.Sprintf("调用位置: %s:%d (%s)", filepath.Base(frame.File), frame.Line, frame.Function)
+		}
+		if !more {
+			break
+		}
+	}
+	return ""
+}
+
 // sendEmailNotification 发送邮件通知
 func (n *EmailNotifier) sendEmailNotification(_ context.Context, level, message string) {
 	if !n.shouldSendEmail(level) {
 		return
 	}
 
-	// 获取调用者信息
-	var callerInfo string
-	if pc, file, line, ok := runtime.Caller(4); ok {
-		funcName := runtime.FuncForPC(pc).Name()
-		callerInfo = fmt.Sprintf("调用位置: %s:%d (%s)", filepath.Base(file), line, funcName)
-	}
+	callerInfo := findExternalCaller()
 
-	// 构建邮件内容
+	// 构建邮件内容（对消息做 HTML 转义，避免标签注入）
 	now := time.Now()
 	subject := fmt.Sprintf("[%s] 系统日志告警 - %s", strings.ToUpper(level), now.Format("2006-01-02 15:04:05"))
 
@@ -365,22 +504,13 @@ func (n *EmailNotifier) sendEmailNotification(_ context.Context, level, message 
 		<p><strong>%s</strong></p>
 		<hr>
 		<p><em>此邮件由系统自动发送，请及时处理。</em></p>
-	`, strings.ToUpper(level), now.Format("2006-01-02 15:04:05"), message, callerInfo)
+	`, html.EscapeString(strings.ToUpper(level)), now.Format("2006-01-02 15:04:05"), html.EscapeString(message), html.EscapeString(callerInfo))
 
 	// 异步发送邮件，避免阻塞日志记录
 	go func() {
-		// 使用带超时的context
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			if err := trace.SendEmail(n.config.ToEmail, subject, body); err != nil {
-				// 避免循环调用，使用简单的输出
-				fmt.Fprintf(os.Stderr, "[邮件通知失败] %v\n", err)
-			}
+		if err := sendEmailWithTimeout(n.config.ToEmail, subject, body, 15*time.Second); err != nil {
+			// 避免循环调用，使用简单的输出
+			fmt.Fprintf(os.Stderr, "[邮件通知失败] %v\n", err)
 		}
 	}()
 }
@@ -391,12 +521,38 @@ var emailMutex sync.RWMutex
 
 // loadEmailConfigFromEnv 从环境变量加载邮件配置
 func loadEmailConfigFromEnv() *EmailConfig {
+	toEmail := os.Getenv("TRACE_EMAIL_TO")
+	if toEmail == "" {
+		toEmail = os.Getenv("NOTIFICATION_EMAIL")
+	}
+	if toEmail == "" {
+		toEmail = trace.GetDefaultNotifyEmail()
+	}
+
+	enabled := false
+	if raw := os.Getenv("TRACE_EMAIL_ENABLED"); raw != "" {
+		if parsed, err := strconv.ParseBool(raw); err == nil {
+			enabled = parsed
+		}
+	} else if toEmail != "" {
+		// 配置了收件人但未显式开关时默认启用
+		enabled = true
+	}
+
 	return &EmailConfig{
-		Enabled:  os.Getenv("TRACE_EMAIL_ENABLED") == "true",
-		ToEmail:  os.Getenv("TRACE_EMAIL_TO"),
+		Enabled:  enabled,
+		ToEmail:  toEmail,
 		OnLevels: []string{"error", "fatal", "panic"},
 		Throttle: 5 * time.Minute,
 	}
+}
+
+// setLoggerEmailConfig 更新默认日志器中的邮件配置
+func setLoggerEmailConfig(config *EmailConfig) {
+	logger := GetDefaultLogger()
+	logger.mutex.Lock()
+	logger.config.EmailConfig = config
+	logger.mutex.Unlock()
 }
 
 // SetEmailConfig 设置邮件配置
@@ -409,7 +565,7 @@ func SetEmailConfig(config *EmailConfig) {
 	}
 
 	globalEmailNotifier = NewEmailNotifier(config)
-	defaultLogger.config.EmailConfig = config
+	setLoggerEmailConfig(config)
 }
 
 // getEmailNotifier 获取邮件通知器
@@ -428,7 +584,7 @@ func getEmailNotifier() *EmailNotifier {
 	if globalEmailNotifier == nil {
 		config := loadEmailConfigFromEnv()
 		globalEmailNotifier = NewEmailNotifier(config)
-		defaultLogger.config.EmailConfig = config
+		setLoggerEmailConfig(config)
 	}
 	return globalEmailNotifier
 }
@@ -512,42 +668,42 @@ func (l *DefaultLogger) WithError(err error) *logrus.Entry {
 
 // Debug 调试日志
 func Debug(args ...any) {
-	defaultLogger.Debug(args...)
+	GetDefaultLogger().Debug(args...)
 }
 
 // Debugf 格式化调试日志
 func Debugf(format string, args ...any) {
-	defaultLogger.Debugf(format, args...)
+	GetDefaultLogger().Debugf(format, args...)
 }
 
 // Info 信息日志
 func Info(args ...any) {
-	defaultLogger.Info(args...)
+	GetDefaultLogger().Info(args...)
 }
 
 // Infof 格式化信息日志
 func Infof(format string, args ...any) {
-	defaultLogger.Infof(format, args...)
+	GetDefaultLogger().Infof(format, args...)
 }
 
 // Warn 警告日志
 func Warn(args ...any) {
-	defaultLogger.Warn(args...)
+	GetDefaultLogger().Warn(args...)
 }
 
 // Warnf 格式化警告日志
 func Warnf(format string, args ...any) {
-	defaultLogger.Warnf(format, args...)
+	GetDefaultLogger().Warnf(format, args...)
 }
 
 // Error 错误日志
 func Error(args ...any) {
-	defaultLogger.Error(args...)
+	GetDefaultLogger().Error(args...)
 }
 
 // ErrorWithEmail 错误日志（带邮件通知）
 func ErrorWithEmail(sendEmail bool, args ...any) {
-	defaultLogger.Error(args...)
+	GetDefaultLogger().Error(args...)
 	if sendEmail {
 		message := fmt.Sprint(args...)
 		sendEmailNotification("error", message)
@@ -556,113 +712,95 @@ func ErrorWithEmail(sendEmail bool, args ...any) {
 
 // Errorf 格式化错误日志
 func Errorf(format string, args ...any) {
-	defaultLogger.Errorf(format, args...)
+	GetDefaultLogger().Errorf(format, args...)
 }
 
 // ErrorfWithEmail 格式化错误日志（带邮件通知）
 func ErrorfWithEmail(sendEmail bool, format string, args ...any) {
-	defaultLogger.Errorf(format, args...)
+	GetDefaultLogger().Errorf(format, args...)
 	if sendEmail {
 		sendEmailNotificationWithFormat("error", format, args...)
 	}
 }
 
+// sendAlertEmailWithTimeout 同步发送致命/恐慌告警邮件，带超时保护
+func sendAlertEmailWithTimeout(level, title, message string) {
+	notifier := getEmailNotifier()
+	if notifier == nil || !notifier.shouldSendEmail(level) {
+		return
+	}
+	subject := fmt.Sprintf("[%s] %s - %s", strings.ToUpper(level), title, time.Now().Format("2006-01-02 15:04:05"))
+	body := fmt.Sprintf("<h2>%s</h2><p>%s</p>", html.EscapeString(title), html.EscapeString(message))
+	if err := sendEmailWithTimeout(notifier.config.ToEmail, subject, body, 10*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "[邮件通知失败] %v\n", err)
+	}
+}
+
 // Fatal 致命错误日志（会调用os.Exit(1)）
 func Fatal(args ...any) {
-	defaultLogger.Fatal(args...)
+	GetDefaultLogger().Fatal(args...)
 }
 
 // FatalWithEmail 致命错误日志（带邮件通知，会调用os.Exit(1)）
 func FatalWithEmail(sendEmail bool, args ...any) {
 	if sendEmail {
-		message := fmt.Sprint(args...)
-		// 先发送邮件，再调用Fatal
-		notifier := getEmailNotifier()
-		if notifier != nil {
-			// 同步发送，因为Fatal会立即退出
-			if notifier.shouldSendEmail("fatal") {
-				trace.SendEmail(notifier.config.ToEmail,
-					fmt.Sprintf("[FATAL] 系统致命错误 - %s", time.Now().Format("2006-01-02 15:04:05")),
-					fmt.Sprintf("<h2>系统致命错误</h2><p>%s</p>", message))
-			}
-		}
+		sendAlertEmailWithTimeout("fatal", "系统致命错误", fmt.Sprint(args...))
 	}
-	Logrus.Fatal(args...)
+	GetDefaultLogger().Fatal(args...)
 }
 
 // Fatalf 格式化致命错误日志
 func Fatalf(format string, args ...any) {
-	defaultLogger.Fatalf(format, args...)
+	GetDefaultLogger().Fatalf(format, args...)
 }
 
 // FatalfWithEmail 格式化致命错误日志（带邮件通知）
 func FatalfWithEmail(sendEmail bool, format string, args ...any) {
 	if sendEmail {
-		message := fmt.Sprintf(format, args...)
-		// 先发送邮件，再调用Fatalf
-		notifier := getEmailNotifier()
-		if notifier != nil && notifier.shouldSendEmail("fatal") {
-			trace.SendEmail(notifier.config.ToEmail,
-				fmt.Sprintf("[FATAL] 系统致命错误 - %s", time.Now().Format("2006-01-02 15:04:05")),
-				fmt.Sprintf("<h2>系统致命错误</h2><p>%s</p>", message))
-		}
+		sendAlertEmailWithTimeout("fatal", "系统致命错误", fmt.Sprintf(format, args...))
 	}
-	Logrus.Fatalf(format, args...)
+	GetDefaultLogger().Fatalf(format, args...)
 }
 
 // Panic 恐慌日志（会调用panic）
 func Panic(args ...any) {
-	defaultLogger.Panic(args...)
+	GetDefaultLogger().Panic(args...)
 }
 
 // PanicWithEmail 恐慌日志（带邮件通知，会调用panic）
 func PanicWithEmail(sendEmail bool, args ...any) {
 	if sendEmail {
-		message := fmt.Sprint(args...)
-		// 先发送邮件，再panic
-		notifier := getEmailNotifier()
-		if notifier != nil && notifier.shouldSendEmail("panic") {
-			trace.SendEmail(notifier.config.ToEmail,
-				fmt.Sprintf("[PANIC] 系统恐慌 - %s", time.Now().Format("2006-01-02 15:04:05")),
-				fmt.Sprintf("<h2>系统恐慌</h2><p>%s</p>", message))
-		}
+		sendAlertEmailWithTimeout("panic", "系统恐慌", fmt.Sprint(args...))
 	}
-	Logrus.Panic(args...)
+	GetDefaultLogger().Panic(args...)
 }
 
 // Panicf 格式化恐慌日志
 func Panicf(format string, args ...any) {
-	defaultLogger.Panicf(format, args...)
+	GetDefaultLogger().Panicf(format, args...)
 }
 
 // PanicfWithEmail 格式化恐慌日志（带邮件通知）
 func PanicfWithEmail(sendEmail bool, format string, args ...any) {
 	if sendEmail {
-		message := fmt.Sprintf(format, args...)
-		// 先发送邮件，再panic
-		notifier := getEmailNotifier()
-		if notifier != nil && notifier.shouldSendEmail("panic") {
-			trace.SendEmail(notifier.config.ToEmail,
-				fmt.Sprintf("[PANIC] 系统恐慌 - %s", time.Now().Format("2006-01-02 15:04:05")),
-				fmt.Sprintf("<h2>系统恐慌</h2><p>%s</p>", message))
-		}
+		sendAlertEmailWithTimeout("panic", "系统恐慌", fmt.Sprintf(format, args...))
 	}
-	Logrus.Panicf(format, args...)
+	GetDefaultLogger().Panicf(format, args...)
 }
 
 // WithField 添加字段
 func WithField(key string, value any) *logrus.Entry {
-	return defaultLogger.WithField(key, value)
+	return GetDefaultLogger().WithField(key, value)
 }
 
 // WithFields 添加多个字段
 func WithFields(fields logrus.Fields) *logrus.Entry {
-	return defaultLogger.WithFields(fields)
+	return GetDefaultLogger().WithFields(fields)
 }
 
 // WithError 添加错误字段
 func WithError(err error) *logrus.Entry {
-	return defaultLogger.WithError(err)
+	return GetDefaultLogger().WithError(err)
 }
 
 // 带追踪上下文的日志方法
@@ -681,32 +819,32 @@ func createTraceFields(traceID, spanID string) logrus.Fields {
 
 // DebugWithTrace 带追踪上下文的调试日志
 func DebugWithTrace(traceID, spanID string, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Debug(args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Debug(args...)
 }
 
 // DebugfWithTrace 带追踪上下文的格式化调试日志
 func DebugfWithTrace(traceID, spanID, format string, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Debugf(format, args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Debugf(format, args...)
 }
 
 // InfoWithTrace 带追踪上下文的信息日志
 func InfoWithTrace(traceID, spanID string, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Info(args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Info(args...)
 }
 
 // InfofWithTrace 带追踪上下文的格式化信息日志
 func InfofWithTrace(traceID, spanID, format string, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Infof(format, args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Infof(format, args...)
 }
 
 // ErrorWithTrace 带追踪上下文的错误日志
 func ErrorWithTrace(traceID, spanID string, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Error(args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Error(args...)
 }
 
 // ErrorWithTraceAndEmail 带追踪上下文的错误日志（带邮件通知）
 func ErrorWithTraceAndEmail(traceID, spanID string, sendEmail bool, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Error(args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Error(args...)
 	if sendEmail {
 		message := fmt.Sprint(args...)
 		sendEmailNotification("error", message)
@@ -715,12 +853,12 @@ func ErrorWithTraceAndEmail(traceID, spanID string, sendEmail bool, args ...any)
 
 // ErrorfWithTrace 带追踪上下文的格式化错误日志
 func ErrorfWithTrace(traceID, spanID, format string, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Errorf(format, args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Errorf(format, args...)
 }
 
 // ErrorfWithTraceAndEmail 带追踪上下文的格式化错误日志（带邮件通知）
 func ErrorfWithTraceAndEmail(traceID, spanID string, sendEmail bool, format string, args ...any) {
-	defaultLogger.WithFields(createTraceFields(traceID, spanID)).Errorf(format, args...)
+	GetDefaultLogger().WithFields(createTraceFields(traceID, spanID)).Errorf(format, args...)
 	if sendEmail {
 		sendEmailNotificationWithFormat("error", format, args...)
 	}
@@ -783,7 +921,7 @@ func InitWithAggregation(logFile, aggregateDir, serviceName string, rotationSize
 
 	// 添加聚合Hook
 	hook := NewAggregatorHook(aggregator, serviceName)
-	Logrus.AddHook(hook)
+	GetDefaultLogger().logrus.AddHook(hook)
 
 	return nil
 }
@@ -893,10 +1031,9 @@ func Close() error {
 		return err
 	}
 
-	// 如果输出是文件，关闭文件句柄
-	if closer, ok := defaultLogger.config.Output.(io.Closer); ok {
-		return closer.Close()
-	}
-
-	return nil
+	// 只关闭日志器自己打开的文件/轮转写入器，避免误关 os.Stdout
+	logger := GetDefaultLogger()
+	logger.mutex.Lock()
+	defer logger.mutex.Unlock()
+	return logger.closeOwnedLocked()
 }

@@ -1,9 +1,12 @@
 package trace
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -11,9 +14,14 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.20.0"
+	"go.opentelemetry.io/otel/trace"
 )
+
+func init() {
+	// 默认使用 W3C Trace Context 传播器，调用方仍可通过 otel.SetTextMapPropagator 覆盖
+	setGlobalPropagator()
+}
 
 // HTTP头部常量定义
 const (
@@ -37,22 +45,49 @@ const (
 	HttpRequestKey  traceContextKey = "http_request"
 )
 
+// setTraceContextHeaders 将自定义追踪上下文写入 HTTP 头部
+func setTraceContextHeaders(header http.Header, traceCtx TraceContext) {
+	if header == nil {
+		return
+	}
+	if traceCtx.TraceID != "" {
+		header.Set(TraceIDHeader, traceCtx.TraceID)
+	} else {
+		header.Del(TraceIDHeader)
+	}
+	if traceCtx.SpanID != "" {
+		header.Set(SpanIDHeader, traceCtx.SpanID)
+	} else {
+		header.Del(SpanIDHeader)
+	}
+	if traceCtx.ParentSpanID != "" {
+		header.Set(ParentSpanIDHeader, traceCtx.ParentSpanID)
+	} else {
+		header.Del(ParentSpanIDHeader)
+	}
+}
+
 // SetTraceContextToHttpHeader 将完整的追踪上下文设置到HTTP头部
 // 同时设置自定义头部和OpenTelemetry标准头部
 func SetTraceContextToHttpHeader(ctx context.Context, traceCtx TraceContext) {
 	if req, ok := ctx.Value(HttpRequestKey).(*http.Request); ok {
-		// 设置自定义头部（向后兼容）
-		if traceCtx.TraceID != "" {
-			req.Header.Set(TraceIDHeader, traceCtx.TraceID)
-		}
-		if traceCtx.SpanID != "" {
-			req.Header.Set(SpanIDHeader, traceCtx.SpanID)
-		}
-		if traceCtx.ParentSpanID != "" {
-			req.Header.Set(ParentSpanIDHeader, traceCtx.ParentSpanID)
-		}
+		setTraceContextHeaders(req.Header, traceCtx)
 		// 同时注入OpenTelemetry标准追踪上下文
 		InjectTraceContext(ctx, req)
+	}
+}
+
+// SetTraceIDToHttpHeader 设置 X-Trace-ID 请求头
+func SetTraceIDToHttpHeader(ctx context.Context, traceID string) {
+	if req, ok := ctx.Value(HttpRequestKey).(*http.Request); ok && req != nil {
+		req.Header.Set(TraceIDHeader, traceID)
+	}
+}
+
+// SetSpanIDToHttpHeader 设置 X-Span-ID 请求头
+func SetSpanIDToHttpHeader(ctx context.Context, spanID string) {
+	if req, ok := ctx.Value(HttpRequestKey).(*http.Request); ok && req != nil {
+		req.Header.Set(SpanIDHeader, spanID)
 	}
 }
 
@@ -89,7 +124,7 @@ func CreateChildSpan(parentTraceCtx TraceContext) TraceContext {
 	if !parentTraceCtx.IsValid() {
 		return CreateRootSpan()
 	}
-	
+
 	// 生成新的span ID作为当前span
 	newSpanID := GenerateSpanID().String()
 
@@ -112,9 +147,9 @@ func CreateRootSpan() TraceContext {
 
 // IsValid 验证追踪上下文是否有效
 func (tc TraceContext) IsValid() bool {
-	return tc.TraceID != "" && tc.SpanID != "" && 
-		   len(strings.TrimSpace(tc.TraceID)) > 0 && 
-		   len(strings.TrimSpace(tc.SpanID)) > 0
+	return tc.TraceID != "" && tc.SpanID != "" &&
+		len(strings.TrimSpace(tc.TraceID)) > 0 &&
+		len(strings.TrimSpace(tc.SpanID)) > 0
 }
 
 // String 返回追踪上下文的字符串表示
@@ -131,13 +166,44 @@ func OpenTelemetryMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 从请求头部提取追踪上下文
 		propagator := otel.GetTextMapPropagator()
-		ctx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		parentCtx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		parentSC := trace.SpanContextFromContext(parentCtx)
 
 		// 创建span
 		tracer := otel.Tracer("github.com/HsiaoL1/trace/http")
 		spanName := generateSpanName(r)
-		ctx, span := tracer.Start(ctx, spanName, trace.WithSpanKind(trace.SpanKindServer))
+		ctx, span := tracer.Start(parentCtx, spanName, trace.WithSpanKind(trace.SpanKindServer))
 		defer span.End()
+
+		// 将 OTel span 上下文同步到自定义 TraceContext，保证日志与 Jaeger 使用同一 TraceID
+		var traceCtx TraceContext
+		if spanSC := span.SpanContext(); spanSC.IsValid() {
+			traceCtx = TraceContext{
+				TraceID: spanSC.TraceID().String(),
+				SpanID:  spanSC.SpanID().String(),
+			}
+			if parentSC.IsValid() {
+				traceCtx.ParentSpanID = parentSC.SpanID().String()
+			}
+		} else if parentSC.IsValid() {
+			// 无可用 Provider 但上游有 W3C traceparent，保持 TraceID 一致
+			traceCtx = TraceContext{
+				TraceID:      parentSC.TraceID().String(),
+				SpanID:       GenerateSpanID().String(),
+				ParentSpanID: parentSC.SpanID().String(),
+			}
+		} else {
+			// 未初始化 TracerProvider 时退回自定义 ID 兼容模式
+			traceCtx = GetTraceContextFromHttpHeader(r)
+			if !traceCtx.IsValid() {
+				traceCtx = CreateRootSpan()
+			} else {
+				traceCtx = CreateChildSpan(traceCtx)
+			}
+		}
+		setTraceContextHeaders(w.Header(), traceCtx)
+		ctx = WithTraceContext(ctx, traceCtx)
+		ctx = WithHttpRequest(ctx, r)
 
 		// 设置HTTP相关属性
 		setHTTPServerSpanAttributes(span, r)
@@ -145,7 +211,7 @@ func OpenTelemetryMiddleware(next http.Handler) http.Handler {
 		// 创建响应writer包装器来捕获状态码
 		wrappedWriter := &responseWriter{
 			ResponseWriter: w,
-			statusCode:     200,
+			statusCode:     http.StatusOK,
 		}
 
 		// 将上下文传递给下一个处理器
@@ -156,24 +222,61 @@ func OpenTelemetryMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// responseWriter 包装器用于捕获HTTP响应状态码
+// responseWriter 包装器用于捕获HTTP响应状态码，并透传 Flusher/Hijacker/Pusher 能力
 type responseWriter struct {
 	http.ResponseWriter
-	statusCode int
+	statusCode  int
+	wroteHeader bool
 }
 
 func (w *responseWriter) WriteHeader(statusCode int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
 	w.statusCode = statusCode
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
 func (w *responseWriter) Write(data []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
 	return w.ResponseWriter.Write(data)
 }
 
-// generateSpanName 生成span名称
+// Unwrap 支持 http.ResponseController 访问底层 ResponseWriter 能力
+func (w *responseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *responseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("底层 ResponseWriter 不支持 Hijack")
+	}
+	return hijacker.Hijack()
+}
+
+func (w *responseWriter) Push(target string, opts *http.PushOptions) error {
+	if pusher, ok := w.ResponseWriter.(http.Pusher); ok {
+		return pusher.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+// generateSpanName 生成span名称，优先使用路由模板降低基数
 func generateSpanName(r *http.Request) string {
-	path := r.URL.Path
+	path := r.Pattern
+	if path == "" {
+		path = r.URL.Path
+	}
 	if path == "" {
 		path = "/"
 	}
@@ -182,14 +285,32 @@ func generateSpanName(r *http.Request) string {
 
 // setHTTPServerSpanAttributes 设置HTTP服务器span属性
 func setHTTPServerSpanAttributes(span trace.Span, r *http.Request) {
+	route := r.Pattern
+	if route == "" {
+		route = r.URL.Path
+	}
+	if route == "" {
+		route = "/"
+	}
+
+	// 去掉 query，避免 token 等敏感参数进入 span
+	sanitizedURL := *r.URL
+	sanitizedURL.RawQuery = ""
+	urlStr := sanitizedURL.String()
+	if !sanitizedURL.IsAbs() && r.Host != "" {
+		urlStr = r.Host + urlStr
+	}
+
 	span.SetAttributes(
 		semconv.HTTPMethod(r.Method),
-		semconv.HTTPURL(r.URL.String()),
-		semconv.HTTPRoute(r.URL.Path),
+		semconv.HTTPURL(urlStr),
+		semconv.HTTPRoute(route),
 	)
 
 	if r.URL.Scheme != "" {
 		span.SetAttributes(semconv.HTTPScheme(r.URL.Scheme))
+	} else if r.TLS != nil {
+		span.SetAttributes(semconv.HTTPScheme("https"))
 	}
 
 	if r.ContentLength > 0 {
@@ -201,11 +322,11 @@ func setHTTPServerSpanAttributes(span trace.Span, r *http.Request) {
 	}
 
 	if remoteAddr := r.RemoteAddr; remoteAddr != "" {
-		// 提取IP地址（移除端口）
-		if colonIndex := strings.LastIndex(remoteAddr, ":"); colonIndex != -1 {
-			remoteAddr = remoteAddr[:colonIndex]
+		host := remoteAddr
+		if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+			host = h
 		}
-		span.SetAttributes(attribute.String("net.peer.ip", remoteAddr))
+		span.SetAttributes(attribute.String("net.peer.ip", host))
 	}
 
 	if host := r.Host; host != "" {
@@ -237,18 +358,30 @@ func ExtractOtelTraceContext(req *http.Request) context.Context {
 	return propagator.Extract(req.Context(), propagation.HeaderCarrier(req.Header))
 }
 
+// sanitizeURLForSpan 去掉 URL 中的 query/fragment，避免敏感参数进入 span 名称或属性
+func sanitizeURLForSpan(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
 // StartHTTPClientSpan 为HTTP客户端请求创建span
 func StartHTTPClientSpan(ctx context.Context, method, url string) (context.Context, trace.Span) {
 	tracer := otel.Tracer("github.com/HsiaoL1/trace/http-client")
-	spanName := fmt.Sprintf("%s %s", method, url)
+	sanitizedURL := sanitizeURLForSpan(url)
+	spanName := fmt.Sprintf("%s %s", method, sanitizedURL)
 	ctx, span := tracer.Start(ctx, spanName, trace.WithSpanKind(trace.SpanKindClient))
-	
+
 	// 设置HTTP客户端属性
 	span.SetAttributes(
 		semconv.HTTPMethod(method),
-		semconv.HTTPURL(url),
+		semconv.HTTPURL(sanitizedURL),
 	)
-	
+
 	return ctx, span
 }
 
@@ -262,7 +395,7 @@ func FinishHTTPClientSpan(span trace.Span, resp *http.Response, err error) {
 			semconv.HTTPStatusCode(resp.StatusCode),
 			attribute.String("http.response.content_length", strconv.FormatInt(resp.ContentLength, 10)),
 		)
-		
+
 		if resp.StatusCode >= 400 {
 			span.SetStatus(codes.Error, http.StatusText(resp.StatusCode))
 		}

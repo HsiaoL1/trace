@@ -11,6 +11,7 @@
 ```bash
 docker run -d --name jaeger \
   -p 16686:16686 \
+  -p 4318:4318 \
   -p 14268:14268 \
   -p 14250:14250 \
   -p 6831:6831/udp \
@@ -23,7 +24,7 @@ docker run -d --name jaeger \
 ### 2. 环境变量配置
 
 ```bash
-export JAEGER_ENDPOINT="http://localhost:14268/api/traces"
+export JAEGER_ENDPOINT="http://localhost:4318/v1/traces"
 export JAEGER_SERVICE_NAME="my-service"
 export JAEGER_ENVIRONMENT="development"
 export JAEGER_VERSION="1.0.0"
@@ -149,7 +150,7 @@ resp, err := client.Get(ctx, "http://api.example.com/users")
 
 | 变量名 | 默认值 | 描述 |
 |--------|---------|------|
-| `JAEGER_ENDPOINT` | `http://localhost:14268/api/traces` | Jaeger收集器端点 |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `JAEGER_ENDPOINT` | `http://localhost:4318/v1/traces` | OTLP HTTP 收集器端点 |
 | `JAEGER_SERVICE_NAME` | `trace-service` | 服务名称 |
 | `JAEGER_ENVIRONMENT` | `development` | 环境名称 |
 | `JAEGER_VERSION` | `1.0.0` | 服务版本 |
@@ -161,7 +162,7 @@ resp, err := client.Get(ctx, "http://api.example.com/users")
 
 ```go
 config := &trace.JaegerConfig{
-    Endpoint:    "http://localhost:14268/api/traces",
+    Endpoint:    "http://localhost:4318/v1/traces",
     ServiceName: "my-service",
     Environment: "production",
     Version:     "2.0.0",

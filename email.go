@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 
 	"gopkg.in/gomail.v2"
 )
 
 // SMTPConfig SMTP配置结构体
 type SMTPConfig struct {
-	Host     string
-	Port     int
-	User     string
-	Password string
-	TLSEnabled bool
+	Host               string
+	Port               int
+	User               string
+	Password           string
+	TLSEnabled         bool
 	InsecureSkipVerify bool
 }
 
@@ -41,11 +42,11 @@ func NewEmailSender() EmailSender {
 // DefaultSMTPConfig 默认SMTP配置
 func DefaultSMTPConfig() SMTPConfig {
 	return SMTPConfig{
-		Host:     "smtp.qq.com",
-		Port:     587,
-		User:     "",
-		Password: "",
-		TLSEnabled: true,
+		Host:               "smtp.qq.com",
+		Port:               587,
+		User:               "",
+		Password:           "",
+		TLSEnabled:         true,
 		InsecureSkipVerify: false,
 	}
 }
@@ -63,31 +64,26 @@ func (e *DefaultEmailSender) GetSMTPConfig() SMTPConfig {
 // LoadSMTPConfigFromEnv 从环境变量加载SMTP配置
 func LoadSMTPConfigFromEnv() SMTPConfig {
 	config := DefaultSMTPConfig()
-	
+
 	if host := os.Getenv("SMTP_HOST"); host != "" {
 		config.Host = host
 	}
-	
+
 	if port := getEnvIntOrDefault("SMTP_PORT", 587); port > 0 {
 		config.Port = port
 	}
-	
+
 	if user := os.Getenv("SMTP_USER"); user != "" {
 		config.User = user
 	}
-	
+
 	if password := os.Getenv("SMTP_PASSWORD"); password != "" {
 		config.Password = password
 	}
-	
-	if tlsEnabled := getEnvBoolOrDefault("SMTP_TLS_ENABLED", true); tlsEnabled {
-		config.TLSEnabled = tlsEnabled
-	}
-	
-	if insecureSkipVerify := getEnvBoolOrDefault("SMTP_INSECURE_SKIP_VERIFY", false); insecureSkipVerify {
-		config.InsecureSkipVerify = insecureSkipVerify
-	}
-	
+
+	config.TLSEnabled = getEnvBoolOrDefault("SMTP_TLS_ENABLED", true)
+	config.InsecureSkipVerify = getEnvBoolOrDefault("SMTP_INSECURE_SKIP_VERIFY", false)
+
 	return config
 }
 
@@ -110,7 +106,6 @@ func getEnvBoolOrDefault(key string, defaultValue bool) bool {
 	}
 	return defaultValue
 }
-
 
 // SendEmail 发送邮件的方法
 func (e *DefaultEmailSender) SendEmail(to, subject, body string) error {
@@ -189,6 +184,48 @@ func SendEmailWithConfig(config SMTPConfig, to, subject, body string) error {
 
 // SendEmail 使用默认配置发送邮件（全局函数，向后兼容）
 func SendEmail(to, subject, body string) error {
-	config := LoadSMTPConfigFromEnv()
-	return SendEmailWithConfig(config, to, subject, body)
+	return SendEmailWithConfig(getSMTPConfig(), to, subject, body)
+}
+
+var smtpConfigOverrideMu sync.RWMutex
+var smtpConfigOverride *SMTPConfig
+
+// SetSMTPConfig 设置全局默认 SMTP 配置
+func SetSMTPConfig(host string, port int, user, password string) {
+	config := DefaultSMTPConfig()
+	config.Host = host
+	config.Port = port
+	config.User = user
+	config.Password = password
+
+	smtpConfigOverrideMu.Lock()
+	smtpConfigOverride = &config
+	smtpConfigOverrideMu.Unlock()
+}
+
+// getSMTPConfig 获取当前生效的 SMTP 配置（优先使用 SetSMTPConfig 设置的值）
+func getSMTPConfig() SMTPConfig {
+	smtpConfigOverrideMu.RLock()
+	defer smtpConfigOverrideMu.RUnlock()
+	if smtpConfigOverride != nil {
+		return *smtpConfigOverride
+	}
+	return LoadSMTPConfigFromEnv()
+}
+
+var defaultNotifyEmailMu sync.RWMutex
+var defaultNotifyEmail string
+
+// SetEmail 设置默认告警通知收件邮箱
+func SetEmail(to string) {
+	defaultNotifyEmailMu.Lock()
+	defaultNotifyEmail = to
+	defaultNotifyEmailMu.Unlock()
+}
+
+// GetDefaultNotifyEmail 获取默认告警通知收件邮箱
+func GetDefaultNotifyEmail() string {
+	defaultNotifyEmailMu.RLock()
+	defer defaultNotifyEmailMu.RUnlock()
+	return defaultNotifyEmail
 }

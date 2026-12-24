@@ -90,12 +90,13 @@ func (s SpanID) IsValid() bool {
 // StartSpan 开始一个新的span
 func StartSpan(ctx context.Context, operationName string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	tracer := otel.Tracer("github.com/HsiaoL1/trace")
-	ctx, span := tracer.Start(ctx, operationName, opts...)
+	// 默认创建 internal span，允许调用方通过 opts 覆盖 SpanKind
+	startOpts := make([]trace.SpanStartOption, 0, len(opts)+1)
+	startOpts = append(startOpts, trace.WithSpanKind(trace.SpanKindInternal))
+	startOpts = append(startOpts, opts...)
+	ctx, span := tracer.Start(ctx, operationName, startOpts...)
 	// 添加基本的span属性
-	span.SetAttributes(
-		attribute.String("component", "github.com/HsiaoL1/trace"),
-		attribute.String("span.kind", "internal"),
-	)
+	span.SetAttributes(attribute.String("component", "github.com/HsiaoL1/trace"))
 	return ctx, span
 }
 

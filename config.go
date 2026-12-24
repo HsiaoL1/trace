@@ -12,17 +12,17 @@ type Config struct {
 	// Jaeger配置
 	Jaeger JaegerConfig `json:"jaeger" yaml:"jaeger"`
 
-	// 日志配置
+	// 日志配置（TRACE_LOG_LEVEL/TRACE_LOG_FILE 会由 logz 初始化时读取）
 	LogLevel string `json:"log_level" yaml:"log_level"`
 	LogFile  string `json:"log_file" yaml:"log_file"`
 
-	// 采样配置
+	// 采样配置（会同步到 Jaeger.SamplingRatio 供采样器使用）
 	SamplingRatio float64 `json:"sampling_ratio" yaml:"sampling_ratio"`
 
 	// 邮件配置
 	SMTP SMTPConfig `json:"smtp" yaml:"smtp"`
 
-	// 其他配置
+	// 预留开关，供调用方自行读取
 	Debug   bool `json:"debug" yaml:"debug"`
 	Metrics bool `json:"metrics" yaml:"metrics"`
 }

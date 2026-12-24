@@ -32,7 +32,19 @@ cd web
 ./start.sh
 ```
 
-服务器将在 `http://localhost:8080` 启动。
+服务器将在 `http://localhost:8080` 启动，默认仅监听 `127.0.0.1`。
+
+### 安全配置（环境变量）
+
+| 变量名 | 默认值 | 描述 |
+|--------|--------|------|
+| `LOG_WEB_HOST` | `127.0.0.1` | 监听地址，远程访问时按需调整 |
+| `LOG_WEB_TOKEN` | 空（不鉴权） | 设置后所有 `/api` 接口需携带 `Authorization: Bearer <token>` 或 `X-API-Token` |
+| `LOG_WEB_ALLOWED_ORIGINS` | 空（不开启 CORS） | 允许跨域的来源，逗号分隔；`*` 表示放开所有来源（不推荐） |
+| `LOG_DIR` | `logs` | 日志目录 |
+| `PORT` | `8080` | 监听端口 |
+
+上传接口限制文件大小为 10MB、仅允许 `.log` / `.log.gz`，且不会覆盖已存在的文件。
 
 ### 2. 访问Web界面
 
@@ -336,9 +348,9 @@ curl http://localhost:8080/api/v1/logs/errors?limit=10
 
 修改 `APIResponse` 结构体来定制响应格式。
 
-### 添加认证
+### 认证与访问控制
 
-在生产环境中，建议添加API密钥或OAuth认证机制。
+服务已内置可选的 API Token 鉴权：设置环境变量 `LOG_WEB_TOKEN` 后，所有 `/api` 接口（需要包含 `/api/v1/*`）都会校验 `Authorization: Bearer <token>` 或 `X-API-Token`。如需对外开放，请同时配置 `LOG_WEB_ALLOWED_ORIGINS` 精确指定信任的跨域来源，避免使用 `*`。
 
 ## 许可证
 

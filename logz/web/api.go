@@ -2,13 +2,13 @@ package main
 
 import (
 	"bufio"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -93,10 +93,10 @@ func (api *APIServer) validateRequest(r *http.Request) error {
 			return fmt.Errorf("unsupported content type: %s", contentType)
 		}
 	}
-	
+
 	// 检查请求大小
 	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20) // 1MB limit
-	
+
 	return nil
 }
 
@@ -108,26 +108,26 @@ func generateRequestID() string {
 // SetupAPIRoutes 设置API路由
 func (api *APIServer) SetupAPIRoutes() {
 	// 日志查询API
-	http.HandleFunc("/api/v1/logs/search", api.handleLogSearch)
-	http.HandleFunc("/api/v1/logs/trace/", api.handleLogSearchByTraceID)
-	http.HandleFunc("/api/v1/logs/span/", api.handleLogSearchBySpanID)
-	http.HandleFunc("/api/v1/logs/level/", api.handleLogSearchByLevel)
-	http.HandleFunc("/api/v1/logs/service/", api.handleLogSearchByService)
-	http.HandleFunc("/api/v1/logs/errors", api.handleErrorLogs)
+	api.ws.mux.HandleFunc("/api/v1/logs/search", api.ws.wrapAPI(api.handleLogSearch))
+	api.ws.mux.HandleFunc("/api/v1/logs/trace/", api.ws.wrapAPI(api.handleLogSearchByTraceID))
+	api.ws.mux.HandleFunc("/api/v1/logs/span/", api.ws.wrapAPI(api.handleLogSearchBySpanID))
+	api.ws.mux.HandleFunc("/api/v1/logs/level/", api.ws.wrapAPI(api.handleLogSearchByLevel))
+	api.ws.mux.HandleFunc("/api/v1/logs/service/", api.ws.wrapAPI(api.handleLogSearchByService))
+	api.ws.mux.HandleFunc("/api/v1/logs/errors", api.ws.wrapAPI(api.handleErrorLogs))
 
 	// 日志写入API
-	http.HandleFunc("/api/v1/logs/write", api.handleLogWrite)
+	api.ws.mux.HandleFunc("/api/v1/logs/write", api.ws.wrapAPI(api.handleLogWrite))
 
 	// 文件管理API
-	http.HandleFunc("/api/v1/files", api.handleGetFiles)
-	http.HandleFunc("/api/v1/files/", api.handleFileOperations)
-	http.HandleFunc("/api/v1/files/content/", api.handleGetFileContent)
+	api.ws.mux.HandleFunc("/api/v1/files", api.ws.wrapAPI(api.handleGetFiles))
+	api.ws.mux.HandleFunc("/api/v1/files/", api.ws.wrapAPI(api.handleFileOperations))
+	api.ws.mux.HandleFunc("/api/v1/files/content/", api.ws.wrapAPI(api.handleGetFileContent))
 
 	// 统计信息API
-	http.HandleFunc("/api/v1/stats", api.handleGetStats)
+	api.ws.mux.HandleFunc("/api/v1/stats", api.ws.wrapAPI(api.handleGetStats))
 
 	// 健康检查API
-	http.HandleFunc("/api/v1/health", api.handleHealthCheck)
+	api.ws.mux.HandleFunc("/api/v1/health", api.ws.wrapAPI(api.handleHealthCheck))
 }
 
 // handleLogSearch 处理日志搜索
@@ -150,8 +150,11 @@ func (api *APIServer) handleLogSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 验证和设置默认值
-	if req.Limit <= 0 || req.Limit > 10000 {
+	if req.Limit <= 0 {
 		req.Limit = 100
+	}
+	if req.Limit > 10000 {
+		req.Limit = 10000
 	}
 	if req.Offset < 0 {
 		req.Offset = 0
@@ -186,8 +189,8 @@ func (api *APIServer) handleLogSearch(w http.ResponseWriter, r *http.Request) {
 	// 添加性能指标
 	duration := time.Since(start)
 	enhancedResult := map[string]interface{}{
-		"result":     result,
-		"duration":   duration.String(),
+		"result":   result,
+		"duration": duration.String(),
 		"query_info": map[string]interface{}{
 			"use_index": req.UseIndex,
 			"limit":     req.Limit,
@@ -211,12 +214,7 @@ func (api *APIServer) handleLogSearchByTraceID(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit == 0 {
-		limit = 100
-	}
-
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, offset := parsePagination(r, 100)
 
 	result, err := logz.QueryLogsByTraceID(traceID, api.ws.logDir, limit, offset)
 	if err != nil {
@@ -240,12 +238,7 @@ func (api *APIServer) handleLogSearchBySpanID(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit == 0 {
-		limit = 100
-	}
-
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, offset := parsePagination(r, 100)
 
 	result, err := logz.QueryLogsBySpanID(spanID, api.ws.logDir, limit, offset)
 	if err != nil {
@@ -269,12 +262,7 @@ func (api *APIServer) handleLogSearchByLevel(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit == 0 {
-		limit = 100
-	}
-
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, offset := parsePagination(r, 100)
 
 	result, err := logz.QueryLogsByLevel(level, api.ws.logDir, limit, offset)
 	if err != nil {
@@ -298,12 +286,7 @@ func (api *APIServer) handleLogSearchByService(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit == 0 {
-		limit = 100
-	}
-
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, offset := parsePagination(r, 100)
 
 	result, err := logz.QueryLogsByService(service, api.ws.logDir, limit, offset)
 	if err != nil {
@@ -321,12 +304,7 @@ func (api *APIServer) handleErrorLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit == 0 {
-		limit = 100
-	}
-
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, offset := parsePagination(r, 100)
 
 	result, err := logz.QueryLogsByLevel("error", api.ws.logDir, limit, offset)
 	if err != nil {
@@ -475,15 +453,16 @@ func (api *APIServer) handleGetFileContent(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit == 0 {
-		limit = 1000
+	fullPath, err := api.ws.safeJoin(filename)
+	if err != nil {
+		api.sendErrorResponse(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, offset := parsePagination(r, 1000)
 	search := r.URL.Query().Get("search")
 
-	content, total, err := api.ws.readLogFile(filepath.Join(api.ws.logDir, filename), limit, offset, search)
+	content, total, err := api.ws.readLogFile(fullPath, limit, offset, search)
 	if err != nil {
 		api.sendErrorResponse(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -535,13 +514,13 @@ func (api *APIServer) handleHealthCheck(w http.ResponseWriter, r *http.Request) 
 
 // handleDeleteFile 处理文件删除
 func (api *APIServer) handleDeleteFile(w http.ResponseWriter, r *http.Request, filename string) {
-	if strings.Contains(filename, "..") || strings.Contains(filename, "/") {
+	fullPath, err := api.ws.safeJoin(filename)
+	if err != nil {
 		api.sendErrorResponse(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
 
-	filepath := filepath.Join(api.ws.logDir, filename)
-	if err := os.Remove(filepath); err != nil {
+	if err := os.Remove(fullPath); err != nil {
 		api.sendErrorResponse(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -551,13 +530,13 @@ func (api *APIServer) handleDeleteFile(w http.ResponseWriter, r *http.Request, f
 
 // handleGetFileInfo 获取文件信息
 func (api *APIServer) handleGetFileInfo(w http.ResponseWriter, r *http.Request, filename string) {
-	if err := api.validateFilename(filename); err != nil {
+	fullPath, err := api.ws.safeJoin(filename)
+	if err != nil {
 		api.sendErrorResponse(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	filepath := filepath.Join(api.ws.logDir, filename)
-	stat, err := os.Stat(filepath)
+	stat, err := os.Stat(fullPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			api.sendErrorResponse(w, "File not found", http.StatusNotFound)
@@ -568,7 +547,7 @@ func (api *APIServer) handleGetFileInfo(w http.ResponseWriter, r *http.Request, 
 	}
 
 	// 计算行数（对于文本文件）
-	lineCount, _ := api.countFileLines(filepath)
+	lineCount, _ := api.countFileLines(fullPath)
 
 	// 格式化文件大小
 	sizeHuman := api.formatFileSize(stat.Size())
@@ -578,41 +557,34 @@ func (api *APIServer) handleGetFileInfo(w http.ResponseWriter, r *http.Request, 
 		Size:         stat.Size(),
 		SizeHuman:    sizeHuman,
 		ModTime:      stat.ModTime(),
-		IsCompressed: strings.HasSuffix(filepath, ".gz"),
-		Path:         filepath,
+		IsCompressed: strings.HasSuffix(fullPath, ".gz"),
 		LineCount:    lineCount,
 	}
 
 	api.sendSuccessResponse(w, fileInfo)
 }
 
-// validateFilename 验证文件名
-func (api *APIServer) validateFilename(filename string) error {
-	if filename == "" {
-		return fmt.Errorf("filename cannot be empty")
-	}
-	if strings.Contains(filename, "..") {
-		return fmt.Errorf("filename cannot contain '..'")
-	}
-	if strings.Contains(filename, "/") || strings.Contains(filename, "\\") {
-		return fmt.Errorf("filename cannot contain path separators")
-	}
-	if len(filename) > 255 {
-		return fmt.Errorf("filename too long")
-	}
-	return nil
-}
-
-// countFileLines 计算文件行数
-func (api *APIServer) countFileLines(filepath string) (int, error) {
-	file, err := os.Open(filepath)
+// countFileLines 计算文件行数（支持 .gz 压缩文件）
+func (api *APIServer) countFileLines(filePath string) (int, error) {
+	file, err := os.Open(filePath)
 	if err != nil {
 		return 0, err
 	}
 	defer file.Close()
 
+	var reader io.Reader = file
+	if strings.HasSuffix(filePath, ".gz") {
+		gzReader, err := gzip.NewReader(file)
+		if err != nil {
+			return 0, err
+		}
+		defer gzReader.Close()
+		reader = gzReader
+	}
+
 	var count int
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), maxLogLineBuffer)
 	for scanner.Scan() {
 		count++
 	}

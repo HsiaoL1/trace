@@ -5,7 +5,7 @@
 ## 🚀 功能特性
 
 ### 核心功能
-- ✅ **Trace ID 和 Span ID 生成**：基于 UUID 的方案，符合 OpenTelemetry 规范
+- ✅ **Trace ID 和 Span ID 生成**：基于 16/8 字节随机数，符合 OpenTelemetry 规范
 - ✅ **HTTP 追踪上下文传递**：自动在服务间传递追踪信息
 - ✅ **结构化日志记录**：基于 logrus，支持多种格式和级别
 - ✅ **日志聚合系统**：专门针对大规模日志处理进行优化，能够处理单服务单天 10G+ 的日志量
@@ -124,7 +124,7 @@ import (
 
 func main() {
     // 设置环境变量
-    os.Setenv("JAEGER_ENDPOINT", "http://localhost:14268/api/traces")
+    os.Setenv("JAEGER_ENDPOINT", "http://localhost:4318/v1/traces")
     os.Setenv("JAEGER_SERVICE_NAME", "my-service")
     os.Setenv("JAEGER_ENABLED", "true")
     
@@ -198,7 +198,7 @@ go run main.go
 
 ## 📋 Trace ID 和 Span ID 生成
 
-### 基于 UUID 的方案（推荐）✅
+### 基于安全随机数的方案（推荐）✅
 
 **特点：**
 - 使用 `crypto/rand` 生成16字节的 Trace ID 和8字节的 Span ID
@@ -381,6 +381,7 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 ```bash
 docker run -d --name jaeger \
   -p 16686:16686 \
+  -p 4318:4318 \
   -p 14268:14268 \
   -p 14250:14250 \
   -p 6831:6831/udp \
@@ -393,7 +394,7 @@ docker run -d --name jaeger \
 #### 2. 环境变量配置
 
 ```bash
-export JAEGER_ENDPOINT="http://localhost:14268/api/traces"
+export JAEGER_ENDPOINT="http://localhost:4318/v1/traces"
 export JAEGER_SERVICE_NAME="my-service"
 export JAEGER_ENVIRONMENT="development"
 export JAEGER_VERSION="1.0.0"
@@ -518,19 +519,20 @@ resp, err := client.Get(ctx, "http://api.example.com/users")
 
 | 变量名 | 默认值 | 描述 |
 |--------|---------|------|
-| `JAEGER_ENDPOINT` | `http://localhost:14268/api/traces` | Jaeger 收集器端点 |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `JAEGER_ENDPOINT` | `http://localhost:4318/v1/traces` | OTLP HTTP 收集器端点 |
 | `JAEGER_SERVICE_NAME` | `trace-service` | 服务名称 |
 | `JAEGER_ENVIRONMENT` | `development` | 环境名称 |
 | `JAEGER_VERSION` | `1.0.0` | 服务版本 |
 | `JAEGER_ENABLED` | `true` | 是否启用 Jaeger |
 | `TRACE_LOG_LEVEL` | `info` | 日志级别 |
+| `TRACE_LOG_FILE` | 空（stdout） | 日志输出文件路径 |
 | `TRACE_SAMPLING_RATIO` | `1.0` | 采样比例 (0.0-1.0) |
 
 #### 程序配置
 
 ```go
 config := &trace.JaegerConfig{
-    Endpoint:    "http://localhost:14268/api/traces",
+    Endpoint:    "http://localhost:4318/v1/traces",
     ServiceName: "my-service",
     Environment: "production",
     Version:     "2.0.0",
@@ -595,7 +597,15 @@ err := logz.SetFileOutput("/var/log/app.log")
 if err != nil {
     log.Fatal(err)
 }
+
+// 输出到文件并按大小轮转（超过 100MB 轮转，最多保留 3 个备份）
+err = logz.SetFileOutputWithRotation("/var/log/app.log", 100*1024*1024, 3)
+if err != nil {
+    log.Fatal(err)
+}
 ```
+
+也可以通过环境变量 `TRACE_LOG_LEVEL`、`TRACE_LOG_FILE` 配置默认日志器。
 
 ### 结构化日志
 
@@ -1043,7 +1053,7 @@ func (s *SnowflakeGenerator) GenerateTraceID() TraceID {
 ## 🎯 使用建议
 
 ### 生产环境推荐
-1. **首选方案**：基于 UUID 的方案（当前实现）
+1. **首选方案**：基于安全随机数的方案（当前实现）
 2. **备选方案**：雪花算法（如果需要有序性）
 
 ### 开发环境推荐
@@ -1054,7 +1064,7 @@ func (s *SnowflakeGenerator) GenerateTraceID() TraceID {
 
 | 方案 | 性能 | 唯一性 | 有序性 | 复杂度 |
 |------|------|--------|--------|--------|
-| UUID | 高 | 极高 | 无 | 低 |
+| 安全随机数 | 高 | 极高 | 无 | 低 |
 | 时间戳 | 高 | 高 | 部分 | 低 |
 | 序列号 | 极高 | 高 | 是 | 中 |
 | 雪花算法 | 高 | 极高 | 是 | 高 |
@@ -1248,7 +1258,7 @@ go run main.go
 ### Q: 如何配置 Jaeger 集成？
 A: 设置环境变量：
 ```bash
-export JAEGER_ENDPOINT="http://localhost:14268/api/traces"
+export JAEGER_ENDPOINT="http://localhost:4318/v1/traces"
 export JAEGER_SERVICE_NAME="my-service"
 export JAEGER_ENABLED="true"
 ```
@@ -1282,6 +1292,7 @@ trace/
 │   ├── README.md      # 日志库文档
 │   ├── logz.go        # 日志核心功能
 │   ├── logz_test.go   # 日志测试
+│   ├── rotate.go      # 按大小轮转的文件写入器
 │   ├── file.go        # 日志聚合功能
 │   ├── file_test.go   # 聚合测试
 │   ├── web/           # Web 界面
