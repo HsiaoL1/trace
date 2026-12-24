@@ -81,6 +81,9 @@ func LoadConfigFromEnv() *Config {
 		}
 	}
 
+	// 将采样比例同步给 Jaeger 配置
+	config.Jaeger.SamplingRatio = config.SamplingRatio
+
 	return config
 }
 

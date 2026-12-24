@@ -54,12 +54,12 @@ type LoggerConfig struct {
 
 // EmailConfig 邮件配置
 type EmailConfig struct {
-	Enabled   bool
-	ToEmail   string
-	OnLevels  []string // 哪些级别发送邮件
-	Throttle  time.Duration // 邮件限流
-	lastSent  time.Time
-	mutex     sync.Mutex
+	Enabled  bool
+	ToEmail  string
+	OnLevels []string      // 哪些级别发送邮件
+	Throttle time.Duration // 邮件限流
+	lastSent time.Time
+	mutex    sync.Mutex
 }
 
 // RotationConfig 轮转配置
@@ -102,7 +102,7 @@ func init() {
 		EnableCaller: false,
 	}
 	defaultLogger = NewDefaultLogger(defaultConfig)
-	
+
 	// 兼容性设置
 	Logrus = defaultLogger.logrus
 }
@@ -117,12 +117,12 @@ func NewDefaultLogger(config *LoggerConfig) *DefaultLogger {
 			EnableCaller: false,
 		}
 	}
-	
+
 	logger := &DefaultLogger{
 		logrus: logrus.New(),
 		config: config,
 	}
-	
+
 	logger.applyConfig()
 	return logger
 }
@@ -131,12 +131,12 @@ func NewDefaultLogger(config *LoggerConfig) *DefaultLogger {
 func (l *DefaultLogger) applyConfig() {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	
+
 	l.setLevel(l.config.Level)
 	l.setFormat(l.config.Format)
 	l.logrus.SetOutput(l.config.Output)
 	l.logrus.SetReportCaller(l.config.EnableCaller)
-	
+
 	if l.config.FilePath != "" {
 		l.setFileOutput(l.config.FilePath)
 	}
@@ -189,7 +189,7 @@ func (l *DefaultLogger) setFormat(format string) {
 		filename := filepath.Base(f.File)
 		return "", fmt.Sprintf("%s:%d", filename, f.Line)
 	}
-	
+
 	switch strings.ToLower(format) {
 	case FormatJSON:
 		l.logrus.SetFormatter(&logrus.JSONFormatter{
@@ -226,7 +226,7 @@ func (l *DefaultLogger) setFileOutput(filePath string) error {
 	if filePath == "" {
 		return fmt.Errorf("文件路径不能为空")
 	}
-	
+
 	// 确保目录存在
 	dir := filepath.Dir(filePath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -258,13 +258,13 @@ func SetFileOutputWithRotation(filePath string, maxSize int64, maxBackups int) e
 	if maxBackups <= 0 {
 		maxBackups = 3
 	}
-	
+
 	defaultLogger.config.RotationConfig = &RotationConfig{
 		MaxSize:    maxSize,
 		MaxBackups: maxBackups,
 		Enabled:    true,
 	}
-	
+
 	// TODO: 这里可以集成 logrotate 或其他轮转库
 	return SetFileOutput(filePath)
 }
@@ -287,9 +287,9 @@ func DisableCaller() {
 
 // EmailNotifier 邮件通知器
 type EmailNotifier struct {
-	config    *EmailConfig
-	throttle  map[string]time.Time
-	mutex     sync.Mutex
+	config   *EmailConfig
+	throttle map[string]time.Time
+	mutex    sync.Mutex
 }
 
 // NewEmailNotifier 创建邮件通知器
@@ -300,7 +300,7 @@ func NewEmailNotifier(config *EmailConfig) *EmailNotifier {
 			Throttle: 5 * time.Minute,
 		}
 	}
-	
+
 	return &EmailNotifier{
 		config:   config,
 		throttle: make(map[string]time.Time),
@@ -312,7 +312,7 @@ func (n *EmailNotifier) shouldSendEmail(level string) bool {
 	if !n.config.Enabled || n.config.ToEmail == "" {
 		return false
 	}
-	
+
 	// 检查级别是否在允许列表中
 	if len(n.config.OnLevels) > 0 {
 		found := false
@@ -326,16 +326,16 @@ func (n *EmailNotifier) shouldSendEmail(level string) bool {
 			return false
 		}
 	}
-	
+
 	// 检查限流
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
-	
+
 	lastSent, exists := n.throttle[level]
 	if exists && time.Since(lastSent) < n.config.Throttle {
 		return false
 	}
-	
+
 	n.throttle[level] = time.Now()
 	return true
 }
@@ -372,7 +372,7 @@ func (n *EmailNotifier) sendEmailNotification(_ context.Context, level, message 
 		// 使用带超时的context
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		
+
 		select {
 		case <-ctx.Done():
 			return
@@ -389,21 +389,25 @@ func (n *EmailNotifier) sendEmailNotification(_ context.Context, level, message 
 var globalEmailNotifier *EmailNotifier
 var emailMutex sync.RWMutex
 
+// loadEmailConfigFromEnv 从环境变量加载邮件配置
+func loadEmailConfigFromEnv() *EmailConfig {
+	return &EmailConfig{
+		Enabled:  os.Getenv("TRACE_EMAIL_ENABLED") == "true",
+		ToEmail:  os.Getenv("TRACE_EMAIL_TO"),
+		OnLevels: []string{"error", "fatal", "panic"},
+		Throttle: 5 * time.Minute,
+	}
+}
+
 // SetEmailConfig 设置邮件配置
 func SetEmailConfig(config *EmailConfig) {
 	emailMutex.Lock()
 	defer emailMutex.Unlock()
-	
+
 	if config == nil {
-		// 从环境变量加载配置
-		config = &EmailConfig{
-			Enabled:   os.Getenv("TRACE_EMAIL_ENABLED") == "true",
-			ToEmail:   os.Getenv("TRACE_EMAIL_TO"),
-			OnLevels:  []string{"error", "fatal", "panic"},
-			Throttle:  5 * time.Minute,
-		}
+		config = loadEmailConfigFromEnv()
 	}
-	
+
 	globalEmailNotifier = NewEmailNotifier(config)
 	defaultLogger.config.EmailConfig = config
 }
@@ -411,10 +415,20 @@ func SetEmailConfig(config *EmailConfig) {
 // getEmailNotifier 获取邮件通知器
 func getEmailNotifier() *EmailNotifier {
 	emailMutex.RLock()
-	defer emailMutex.RUnlock()
-	
+	notifier := globalEmailNotifier
+	emailMutex.RUnlock()
+
+	if notifier != nil {
+		return notifier
+	}
+
+	// 先释放读锁再获取写锁，避免 RWMutex 重入导致死锁
+	emailMutex.Lock()
+	defer emailMutex.Unlock()
 	if globalEmailNotifier == nil {
-		SetEmailConfig(nil) // 懒加载
+		config := loadEmailConfigFromEnv()
+		globalEmailNotifier = NewEmailNotifier(config)
+		defaultLogger.config.EmailConfig = config
 	}
 	return globalEmailNotifier
 }
@@ -567,7 +581,7 @@ func FatalWithEmail(sendEmail bool, args ...any) {
 		if notifier != nil {
 			// 同步发送，因为Fatal会立即退出
 			if notifier.shouldSendEmail("fatal") {
-				trace.SendEmail(notifier.config.ToEmail, 
+				trace.SendEmail(notifier.config.ToEmail,
 					fmt.Sprintf("[FATAL] 系统致命错误 - %s", time.Now().Format("2006-01-02 15:04:05")),
 					fmt.Sprintf("<h2>系统致命错误</h2><p>%s</p>", message))
 			}
@@ -588,7 +602,7 @@ func FatalfWithEmail(sendEmail bool, format string, args ...any) {
 		// 先发送邮件，再调用Fatalf
 		notifier := getEmailNotifier()
 		if notifier != nil && notifier.shouldSendEmail("fatal") {
-			trace.SendEmail(notifier.config.ToEmail, 
+			trace.SendEmail(notifier.config.ToEmail,
 				fmt.Sprintf("[FATAL] 系统致命错误 - %s", time.Now().Format("2006-01-02 15:04:05")),
 				fmt.Sprintf("<h2>系统致命错误</h2><p>%s</p>", message))
 		}
@@ -608,7 +622,7 @@ func PanicWithEmail(sendEmail bool, args ...any) {
 		// 先发送邮件，再panic
 		notifier := getEmailNotifier()
 		if notifier != nil && notifier.shouldSendEmail("panic") {
-			trace.SendEmail(notifier.config.ToEmail, 
+			trace.SendEmail(notifier.config.ToEmail,
 				fmt.Sprintf("[PANIC] 系统恐慌 - %s", time.Now().Format("2006-01-02 15:04:05")),
 				fmt.Sprintf("<h2>系统恐慌</h2><p>%s</p>", message))
 		}
@@ -628,7 +642,7 @@ func PanicfWithEmail(sendEmail bool, format string, args ...any) {
 		// 先发送邮件，再panic
 		notifier := getEmailNotifier()
 		if notifier != nil && notifier.shouldSendEmail("panic") {
-			trace.SendEmail(notifier.config.ToEmail, 
+			trace.SendEmail(notifier.config.ToEmail,
 				fmt.Sprintf("[PANIC] 系统恐慌 - %s", time.Now().Format("2006-01-02 15:04:05")),
 				fmt.Sprintf("<h2>系统恐慌</h2><p>%s</p>", message))
 		}
@@ -878,11 +892,11 @@ func Close() error {
 	if err := CloseAggregator(); err != nil {
 		return err
 	}
-	
+
 	// 如果输出是文件，关闭文件句柄
 	if closer, ok := defaultLogger.config.Output.(io.Closer); ok {
 		return closer.Close()
 	}
-	
+
 	return nil
 }

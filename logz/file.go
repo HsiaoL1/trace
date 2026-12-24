@@ -2,6 +2,7 @@ package logz
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -48,7 +50,7 @@ type LogAggregator struct {
 	maxBackups    int
 	aggregateFile *os.File
 	writer        *bufio.Writer
-	mutex         sync.RWMutex
+	writeMu       sync.Mutex // 保护缓冲、文件与偏移量
 	lastRotation  time.Time
 	currentFileID string
 	currentOffset int64
@@ -60,7 +62,6 @@ type LogAggregator struct {
 	// 批量写入
 	batchSize     int
 	batchBuffer   []LogEntry
-	batchMutex    sync.Mutex
 	batchTicker   *time.Ticker
 	flushInterval time.Duration
 
@@ -69,15 +70,16 @@ type LogAggregator struct {
 	compressMutex sync.Mutex
 
 	// 生命周期管理
-	ctx       context.Context
-	cancel    context.CancelFunc
-	done      chan struct{}
-	closed    bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closed     atomic.Bool
 	closeMutex sync.Mutex
+	bgWG       sync.WaitGroup
 
 	// 索引工作队列
 	indexQueue   chan LogEntry
 	indexWorkers int
+	indexWG      sync.WaitGroup
 }
 
 // LogQuery 日志查询条件
@@ -176,13 +178,12 @@ func NewLogAggregator(outputDir, serviceName string, rotationSize int64, maxBack
 		compressAfter: 24 * time.Hour,
 		ctx:           ctx,
 		cancel:        cancel,
-		done:          make(chan struct{}),
 		indexQueue:    make(chan LogEntry, 1000), // 缓冲队列
-		indexWorkers:  2,                        // 索引工作线程数
+		indexWorkers:  2,                         // 索引工作线程数
 	}
 
 	// 初始化聚合文件
-	if err := aggregator.initializeFile(); err != nil {
+	if err := aggregator.initializeFileLocked(); err != nil {
 		cancel()
 		indexDB.Close()
 		return nil, err
@@ -194,21 +195,20 @@ func NewLogAggregator(outputDir, serviceName string, rotationSize int64, maxBack
 	return aggregator, nil
 }
 
-// initializeFile 初始化聚合文件
-func (la *LogAggregator) initializeFile() error {
-	la.mutex.Lock()
-	defer la.mutex.Unlock()
-
+// initializeFileLocked 初始化聚合文件（调用方需持有 writeMu）
+func (la *LogAggregator) initializeFileLocked() error {
 	// 关闭现有文件
 	if la.writer != nil {
 		if err := la.writer.Flush(); err != nil {
 			return fmt.Errorf("刷新缓冲区失败: %w", err)
 		}
+		la.writer = nil
 	}
 	if la.aggregateFile != nil {
 		if err := la.aggregateFile.Close(); err != nil {
 			return fmt.Errorf("关闭文件失败: %w", err)
 		}
+		la.aggregateFile = nil
 	}
 
 	// 生成文件ID
@@ -242,7 +242,7 @@ func (la *LogAggregator) getFileSequence(date time.Time) int {
 	if err != nil {
 		return 1
 	}
-	
+
 	// 过滤压缩文件
 	var validFiles []string
 	for _, file := range files {
@@ -250,88 +250,93 @@ func (la *LogAggregator) getFileSequence(date time.Time) int {
 			validFiles = append(validFiles, file)
 		}
 	}
-	
-	return len(validFiles) + 1
+
+	// 从现有文件数 +1 开始，跳过已存在的文件，避免删除/压缩后撞名
+	seq := len(validFiles) + 1
+	for {
+		candidate := fmt.Sprintf("%s_%s_%03d.log", la.serviceName, date.Format("2006-01-02"), seq)
+		if _, err := os.Stat(filepath.Join(la.outputDir, candidate)); os.IsNotExist(err) {
+			return seq
+		}
+		seq++
+	}
 }
 
 // WriteLog 写入日志到聚合文件
 func (la *LogAggregator) WriteLog(entry LogEntry) error {
-	// 检查是否已关闭
-	la.closeMutex.Lock()
-	if la.closed {
-		la.closeMutex.Unlock()
+	la.writeMu.Lock()
+	defer la.writeMu.Unlock()
+
+	if la.closed.Load() {
 		return errors.New("聚合器已关闭")
 	}
-	la.closeMutex.Unlock()
 
-	la.batchMutex.Lock()
-	defer la.batchMutex.Unlock()
-
-	// 设置文件信息
-	entry.FileID = la.currentFileID
-	entry.Offset = la.currentOffset
 	if entry.Timestamp == "" {
 		entry.Timestamp = time.Now().Format(time.RFC3339)
 	}
 
-	// 添加到批量缓冲区
+	// 添加到批量缓冲区，FileID/Offset 在真正写入文件时再分配
 	la.batchBuffer = append(la.batchBuffer, entry)
 
-	// 检查是否需要轮转文件
-	if la.shouldRotate() {
-		if err := la.rotateFile(); err != nil {
-			return fmt.Errorf("轮转文件失败: %w", err)
+	// 缓冲区达到阈值时先写入文件
+	if len(la.batchBuffer) >= la.batchSize {
+		if err := la.flushBatchLocked(); err != nil {
+			return err
 		}
 	}
 
-	// 检查是否需要批量写入
-	if len(la.batchBuffer) >= la.batchSize {
-		return la.flushBatch()
+	// 检查是否需要轮转文件
+	if la.shouldRotateLocked() {
+		if err := la.rotateFileLocked(); err != nil {
+			return fmt.Errorf("轮转文件失败: %w", err)
+		}
 	}
 
 	return nil
 }
 
-// flushBatch 刷新批量缓冲区
-func (la *LogAggregator) flushBatch() error {
+// flushBatchLocked 刷新批量缓冲区（调用方需持有 writeMu）
+func (la *LogAggregator) flushBatchLocked() error {
 	if len(la.batchBuffer) == 0 {
 		return nil
 	}
+	if la.writer == nil {
+		return errors.New("聚合文件未初始化或已关闭")
+	}
 
-	la.mutex.Lock()
-	defer la.mutex.Unlock()
+	batch := la.batchBuffer
+	la.batchBuffer = make([]LogEntry, 0, la.batchSize)
 
-	// 为本次批量做备份
-	batchToWrite := make([]LogEntry, len(la.batchBuffer))
-	copy(batchToWrite, la.batchBuffer)
-
-	// 先清空缓冲区，避免长时间锁定
-	la.batchBuffer = la.batchBuffer[:0]
-
-	// 写入所有条目
-	for _, entry := range batchToWrite {
-		// 序列化日志条目
-		data, err := json.Marshal(entry)
-		if err != nil {
-			return fmt.Errorf("序列化日志条目失败: %w", err)
+	for i := range batch {
+		entry := batch[i]
+		// 在真正写入前分配文件信息与偏移量，保证索引指向准确位置
+		entry.FileID = la.currentFileID
+		entry.Offset = la.currentOffset
+		if entry.Timestamp == "" {
+			entry.Timestamp = time.Now().Format(time.RFC3339)
 		}
 
-		// 写入文件
+		data, err := json.Marshal(entry)
+		if err != nil {
+			// 单条序列化失败不影响同批其他日志
+			fmt.Fprintf(os.Stderr, "[序列化日志条目错误] %v\n", err)
+			continue
+		}
+
 		line := append(data, '\n')
 		if _, err := la.writer.Write(line); err != nil {
+			// 写失败时把未写入的条目放回缓冲区，避免丢失
+			la.batchBuffer = append(append([]LogEntry{}, batch[i:]...), la.batchBuffer...)
 			return fmt.Errorf("写入日志文件失败: %w", err)
 		}
 
 		// 更新偏移量
 		la.currentOffset += int64(len(line))
 
-		// 异步添加到索引队列
+		// 异步添加到索引队列（队列满时跳过，不阻塞写入）
 		select {
 		case la.indexQueue <- entry:
-		case <-la.ctx.Done():
-			return la.ctx.Err()
 		default:
-			// 队列已满，跳过索引
 		}
 	}
 
@@ -343,70 +348,60 @@ func (la *LogAggregator) flushBatch() error {
 	return nil
 }
 
+// indexKey 生成索引复合 key：条件值 + 文件ID + 偏移量，避免同条件多条日志互相覆盖
+func indexKey(condition, fileID string, offset int64) []byte {
+	return []byte(fmt.Sprintf("%s\x00%s\x00%020d", condition, fileID, offset))
+}
+
 // addToIndex 添加到索引（在工作线程中调用）
 func (la *LogAggregator) addToIndex(entry LogEntry) error {
+	la.indexMutex.RLock()
+	defer la.indexMutex.RUnlock()
+	if la.indexDB == nil {
+		return errors.New("索引数据库已关闭")
+	}
+
 	return la.indexDB.Update(func(tx *bbolt.Tx) error {
-		value := fmt.Sprintf("%s:%d", entry.FileID, entry.Offset)
-		
-		// 添加TraceID索引
-		if entry.TraceID != "" {
-			if bucket := tx.Bucket([]byte("trace_id")); bucket != nil {
-				if err := bucket.Put([]byte(entry.TraceID), []byte(value)); err != nil {
-					return fmt.Errorf("添加TraceID索引失败: %w", err)
-				}
+		value := []byte(fmt.Sprintf("%s:%d", entry.FileID, entry.Offset))
+
+		put := func(bucketName, condition string) error {
+			if condition == "" {
+				return nil
 			}
+			bucket := tx.Bucket([]byte(bucketName))
+			if bucket == nil {
+				return nil
+			}
+			if err := bucket.Put(indexKey(condition, entry.FileID, entry.Offset), value); err != nil {
+				return fmt.Errorf("添加%s索引失败: %w", bucketName, err)
+			}
+			return nil
 		}
 
-		// 添加SpanID索引
-		if entry.SpanID != "" {
-			if bucket := tx.Bucket([]byte("span_id")); bucket != nil {
-				if err := bucket.Put([]byte(entry.SpanID), []byte(value)); err != nil {
-					return fmt.Errorf("添加SpanID索引失败: %w", err)
-				}
-			}
+		if err := put("trace_id", entry.TraceID); err != nil {
+			return err
 		}
-
-		// 添加级别索引
-		if entry.Level != "" {
-			if bucket := tx.Bucket([]byte("level")); bucket != nil {
-				key := strings.ToLower(entry.Level)
-				if err := bucket.Put([]byte(key), []byte(value)); err != nil {
-					return fmt.Errorf("添加级别索引失败: %w", err)
-				}
-			}
+		if err := put("span_id", entry.SpanID); err != nil {
+			return err
 		}
-
-		// 添加服务索引
-		if entry.Service != "" {
-			if bucket := tx.Bucket([]byte("service")); bucket != nil {
-				if err := bucket.Put([]byte(entry.Service), []byte(value)); err != nil {
-					return fmt.Errorf("添加服务索引失败: %w", err)
-				}
-			}
+		if err := put("level", strings.ToLower(entry.Level)); err != nil {
+			return err
 		}
-
-		// 添加时间索引
-		if entry.Timestamp != "" {
-			if bucket := tx.Bucket([]byte("time")); bucket != nil {
-				if err := bucket.Put([]byte(entry.Timestamp), []byte(value)); err != nil {
-					return fmt.Errorf("添加时间索引失败: %w", err)
-				}
-			}
+		if err := put("service", entry.Service); err != nil {
+			return err
 		}
-
+		if err := put("time", entry.Timestamp); err != nil {
+			return err
+		}
 		return nil
 	})
 }
 
-// shouldRotate 检查是否需要轮转文件
-func (la *LogAggregator) shouldRotate() bool {
+// shouldRotateLocked 检查是否需要轮转文件（调用方需持有 writeMu）
+func (la *LogAggregator) shouldRotateLocked() bool {
 	// 检查文件大小
-	if la.aggregateFile != nil {
-		if stat, err := la.aggregateFile.Stat(); err == nil {
-			if stat.Size() >= la.rotationSize {
-				return true
-			}
-		}
+	if la.currentOffset >= la.rotationSize {
+		return true
 	}
 
 	// 检查日期变化（跨天轮转）
@@ -414,10 +409,10 @@ func (la *LogAggregator) shouldRotate() bool {
 	return now.Day() != la.lastRotation.Day() || now.Month() != la.lastRotation.Month() || now.Year() != la.lastRotation.Year()
 }
 
-// rotateFile 轮转文件
-func (la *LogAggregator) rotateFile() error {
+// rotateFileLocked 轮转文件（调用方需持有 writeMu）
+func (la *LogAggregator) rotateFileLocked() error {
 	// 刷新批量缓冲区
-	if err := la.flushBatch(); err != nil {
+	if err := la.flushBatchLocked(); err != nil {
 		return fmt.Errorf("轮转前刷新失败: %w", err)
 	}
 
@@ -426,11 +421,13 @@ func (la *LogAggregator) rotateFile() error {
 		if err := la.writer.Flush(); err != nil {
 			return fmt.Errorf("刷新文件失败: %w", err)
 		}
+		la.writer = nil
 	}
 	if la.aggregateFile != nil {
 		if err := la.aggregateFile.Close(); err != nil {
 			return fmt.Errorf("关闭文件失败: %w", err)
 		}
+		la.aggregateFile = nil
 	}
 
 	// 清理旧文件
@@ -440,7 +437,7 @@ func (la *LogAggregator) rotateFile() error {
 	}
 
 	// 初始化新文件
-	if err := la.initializeFile(); err != nil {
+	if err := la.initializeFileLocked(); err != nil {
 		return fmt.Errorf("初始化新文件失败: %w", err)
 	}
 
@@ -474,11 +471,13 @@ func (la *LogAggregator) cleanupOldFiles() error {
 func (la *LogAggregator) startBackgroundTasks() {
 	// 启动索引工作线程
 	for i := 0; i < la.indexWorkers; i++ {
+		la.indexWG.Add(1)
 		go la.indexWorker()
 	}
 
 	// 启动定时刷新任务
 	la.batchTicker = time.NewTicker(la.flushInterval)
+	la.bgWG.Add(2)
 	go la.flushTask()
 
 	// 启动清理和压缩任务
@@ -487,27 +486,27 @@ func (la *LogAggregator) startBackgroundTasks() {
 
 // indexWorker 索引工作线程
 func (la *LogAggregator) indexWorker() {
-	for {
-		select {
-		case entry := <-la.indexQueue:
-			if err := la.addToIndex(entry); err != nil {
-				// 索引失败不影响主流程，只记录错误
-				fmt.Fprintf(os.Stderr, "[索引错误] %v\n", err)
-			}
-		case <-la.ctx.Done():
-			return
+	defer la.indexWG.Done()
+	for entry := range la.indexQueue {
+		if err := la.addToIndex(entry); err != nil {
+			// 索引失败不影响主流程，只记录错误
+			fmt.Fprintf(os.Stderr, "[索引错误] %v\n", err)
 		}
 	}
 }
 
 // flushTask 定时刷新任务
 func (la *LogAggregator) flushTask() {
+	defer la.bgWG.Done()
 	defer la.batchTicker.Stop()
-	
+
 	for {
 		select {
 		case <-la.batchTicker.C:
-			if err := la.flushBatch(); err != nil {
+			la.writeMu.Lock()
+			err := la.flushBatchLocked()
+			la.writeMu.Unlock()
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "[刷新错误] %v\n", err)
 			}
 		case <-la.ctx.Done():
@@ -518,6 +517,7 @@ func (la *LogAggregator) flushTask() {
 
 // maintenanceTask 维护任务（清理和压缩）
 func (la *LogAggregator) maintenanceTask() {
+	defer la.bgWG.Done()
 	maintenanceTicker := time.NewTicker(1 * time.Hour)
 	defer maintenanceTicker.Stop()
 
@@ -526,7 +526,7 @@ func (la *LogAggregator) maintenanceTask() {
 		case <-maintenanceTicker.C:
 			// 压缩旧文件
 			la.compressOldFiles()
-			
+
 			// 清理过期文件
 			if err := la.cleanupOldFiles(); err != nil {
 				fmt.Fprintf(os.Stderr, "[清理错误] %v\n", err)
@@ -551,9 +551,13 @@ func (la *LogAggregator) compressOldFiles() {
 		return
 	}
 
+	la.writeMu.Lock()
+	currentFileID := la.currentFileID
+	la.writeMu.Unlock()
+
 	for _, file := range files {
 		// 跳过当前正在写入的文件
-		if strings.Contains(file, la.currentFileID) {
+		if strings.Contains(file, currentFileID) {
 			continue
 		}
 
@@ -622,29 +626,37 @@ func (la *LogAggregator) compressFile(filePath string) error {
 func (la *LogAggregator) Close() error {
 	la.closeMutex.Lock()
 	defer la.closeMutex.Unlock()
-	
-	if la.closed {
+
+	if la.closed.Load() {
 		return nil // 已经关闭
 	}
-	la.closed = true
+	la.closed.Store(true)
 
-	// 取消上下文，停止所有后台任务
+	// 取消上下文，让定时任务退出
 	la.cancel()
-
-	// 等待后台任务结束
-	select {
-	case <-la.done:
-	case <-time.After(10 * time.Second):
-		// 超时保护
-	}
+	la.bgWG.Wait()
 
 	// 最后一次刷新批量缓冲区
-	la.batchMutex.Lock()
-	la.flushBatch()
-	la.batchMutex.Unlock()
+	la.writeMu.Lock()
+	if err := la.flushBatchLocked(); err != nil {
+		fmt.Fprintf(os.Stderr, "[关闭前刷新错误] %v\n", err)
+	}
+	la.writeMu.Unlock()
+
+	// 关闭索引队列并等待工作线程处理完剩余索引
+	close(la.indexQueue)
+	la.indexWG.Wait()
+
+	// 关闭索引数据库
+	la.indexMutex.Lock()
+	if la.indexDB != nil {
+		la.indexDB.Close()
+		la.indexDB = nil
+	}
+	la.indexMutex.Unlock()
 
 	// 关闭文件
-	la.mutex.Lock()
+	la.writeMu.Lock()
 	if la.writer != nil {
 		la.writer.Flush()
 		la.writer = nil
@@ -653,25 +665,28 @@ func (la *LogAggregator) Close() error {
 		la.aggregateFile.Close()
 		la.aggregateFile = nil
 	}
-	la.mutex.Unlock()
-
-	// 关闭索引数据库
-	if la.indexDB != nil {
-		la.indexDB.Close()
-		la.indexDB = nil
-	}
-
-	// 关闭索引队列
-	close(la.indexQueue)
-
-	// 关闭完成通知
-	close(la.done)
+	la.writeMu.Unlock()
 
 	return nil
 }
 
+// normalizeLogQuery 规范化查询分页参数，避免负值或过大值导致越界
+func normalizeLogQuery(query LogQuery) LogQuery {
+	if query.Limit <= 0 {
+		query.Limit = 100
+	}
+	if query.Limit > 10000 {
+		query.Limit = 10000
+	}
+	if query.Offset < 0 {
+		query.Offset = 0
+	}
+	return query
+}
+
 // QueryLogs 查询日志
 func QueryLogs(query LogQuery, logDir string) (*LogQueryResult, error) {
+	query = normalizeLogQuery(query)
 	result := &LogQueryResult{
 		Entries: make([]LogEntry, 0),
 		Limit:   query.Limit,
@@ -683,10 +698,10 @@ func QueryLogs(query LogQuery, logDir string) (*LogQueryResult, error) {
 
 	// 如果使用索引且查询条件简单，尝试使用索引
 	if query.UseIndex && aggregator != nil && canUseIndex(query) {
-		entries, err := queryWithIndex(query, logDir, aggregator)
+		entries, total, err := queryWithIndex(query, logDir, aggregator)
 		if err == nil {
 			result.Entries = entries
-			result.Total = len(entries)
+			result.Total = total
 			return result, nil
 		}
 	}
@@ -697,6 +712,11 @@ func QueryLogs(query LogQuery, logDir string) (*LogQueryResult, error) {
 
 // canUseIndex 检查是否可以使用索引
 func canUseIndex(query LogQuery) bool {
+	// 消息内容与时间范围无法通过当前索引过滤，走文件扫描
+	if query.Message != "" || !query.StartTime.IsZero() || !query.EndTime.IsZero() {
+		return false
+	}
+
 	// 只有单一条件查询才使用索引
 	conditions := 0
 	if query.TraceID != "" {
@@ -716,61 +736,87 @@ func canUseIndex(query LogQuery) bool {
 }
 
 // queryWithIndex 使用索引查询
-func queryWithIndex(query LogQuery, logDir string, aggregator *LogAggregator) ([]LogEntry, error) {
-	var entries []LogEntry
-	var bucketName string
-	var key []byte
+func queryWithIndex(query LogQuery, logDir string, aggregator *LogAggregator) ([]LogEntry, int, error) {
+	var bucketName, condition string
 
-	// 确定查询的索引桶和键
+	// 确定查询的索引桶和条件值
 	if query.TraceID != "" {
 		bucketName = "trace_id"
-		key = []byte(query.TraceID)
+		condition = query.TraceID
 	} else if query.SpanID != "" {
 		bucketName = "span_id"
-		key = []byte(query.SpanID)
+		condition = query.SpanID
 	} else if query.Level != "" {
 		bucketName = "level"
-		key = []byte(strings.ToLower(query.Level))
+		condition = strings.ToLower(query.Level)
 	} else if query.Service != "" {
 		bucketName = "service"
-		key = []byte(query.Service)
+		condition = query.Service
+	} else {
+		return nil, 0, fmt.Errorf("缺少可用的索引查询条件")
 	}
 
-	// 从索引中查找
+	prefix := []byte(condition + "\x00")
+	var entries []LogEntry
+
+	aggregator.indexMutex.RLock()
+	defer aggregator.indexMutex.RUnlock()
+	if aggregator.indexDB == nil {
+		return nil, 0, errors.New("索引数据库已关闭")
+	}
+
+	// 前缀扫描该条件下的所有索引条目
 	err := aggregator.indexDB.View(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(bucketName))
 		if bucket == nil {
 			return fmt.Errorf("索引桶不存在")
 		}
 
-		value := bucket.Get(key)
-		if value == nil {
-			return fmt.Errorf("未找到匹配的索引")
-		}
+		cursor := bucket.Cursor()
+		for k, v := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+			// 解析索引值
+			parts := strings.SplitN(string(v), ":", 2)
+			if len(parts) != 2 {
+				continue
+			}
 
-		// 解析索引值
-		parts := strings.Split(string(value), ":")
-		if len(parts) != 2 {
-			return fmt.Errorf("索引格式错误")
-		}
+			fileID := parts[0]
+			offset, err := strconv.ParseInt(parts[1], 10, 64)
+			if err != nil {
+				continue
+			}
 
-		fileID := parts[0]
-		offset, err := strconv.ParseInt(parts[1], 10, 64)
-		if err != nil {
-			return err
-		}
+			// 从文件中读取日志条目
+			entry, err := readLogEntry(filepath.Join(logDir, fileID+".log"), offset)
+			if err != nil {
+				continue
+			}
 
-		// 从文件中读取日志条目
-		entry, err := readLogEntry(filepath.Join(logDir, fileID+".log"), offset)
-		if err != nil {
-			return err
+			if !matchesQuery(entry, query) {
+				continue
+			}
+			entries = append(entries, entry)
 		}
-
-		entries = append(entries, entry)
 		return nil
 	})
+	if err != nil {
+		return nil, 0, err
+	}
 
-	return entries, err
+	total := len(entries)
+	if query.Offset >= total {
+		entries = []LogEntry{}
+	} else {
+		end := query.Offset + query.Limit
+		if end > total {
+			end = total
+		}
+		entries = entries[query.Offset:end]
+	}
+	if entries == nil {
+		entries = make([]LogEntry, 0)
+	}
+	return entries, total, nil
 }
 
 // readLogEntry 从文件中读取指定偏移量的日志条目

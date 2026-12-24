@@ -24,6 +24,8 @@ type JaegerConfig struct {
 	Environment string
 	Version     string
 	Enabled     bool
+	// SamplingRatio 采样比例（0~1）；<=0 时按环境自动选择（开发环境全采样，其他环境 10%）
+	SamplingRatio float64
 }
 
 // DefaultJaegerConfig 默认配置
@@ -66,7 +68,21 @@ func LoadJaegerConfigFromEnv() *JaegerConfig {
 		}
 	}
 
+	if ratioStr := os.Getenv("TRACE_SAMPLING_RATIO"); ratioStr != "" {
+		if ratio, err := strconv.ParseFloat(ratioStr, 64); err == nil && ratio >= 0.0 && ratio <= 1.0 {
+			config.SamplingRatio = ratio
+		}
+	}
+
 	return config
+}
+
+// setGlobalPropagator 设置全局 W3C 追踪上下文传播器
+func setGlobalPropagator() {
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
 }
 
 // InitJaeger 初始化Jaeger追踪
@@ -74,6 +90,9 @@ func InitJaeger(config *JaegerConfig) (func(), error) {
 	if config == nil {
 		return nil, fmt.Errorf("config cannot be nil")
 	}
+
+	// 无论是否启用导出，都需要设置传播器，保证 traceparent 解析/注入可用
+	setGlobalPropagator()
 
 	if !config.Enabled {
 		return func() {}, nil
@@ -108,12 +127,6 @@ func InitJaeger(config *JaegerConfig) (func(), error) {
 
 	// 设置全局trace provider
 	otel.SetTracerProvider(tp)
-
-	// 设置全局propagator
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
-		propagation.Baggage{},
-	))
 
 	// 返回清理函数
 	return func() {
@@ -151,18 +164,24 @@ func validateJaegerConfig(config *JaegerConfig) error {
 	if config.Endpoint == "" {
 		return fmt.Errorf("endpoint cannot be empty")
 	}
+	if config.SamplingRatio < 0.0 || config.SamplingRatio > 1.0 {
+		return fmt.Errorf("sampling ratio must be between 0.0 and 1.0, got %f", config.SamplingRatio)
+	}
 	return nil
 }
 
 // createOTLPExporter 创建OTLP导出器
 func createOTLPExporter(ctx context.Context, config *JaegerConfig) (sdktrace.SpanExporter, error) {
-	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpoint(config.Endpoint),
-	}
-
-	// 根据端点协议决定是否使用TLS
-	if strings.HasPrefix(config.Endpoint, "http://") {
-		opts = append(opts, otlptracehttp.WithInsecure())
+	var opts []otlptracehttp.Option
+	if strings.Contains(config.Endpoint, "://") {
+		// 完整 URL（含 scheme/path），使用 WithEndpointURL
+		opts = append(opts, otlptracehttp.WithEndpointURL(config.Endpoint))
+	} else {
+		// 仅 host:port 形式，默认使用非 TLS
+		opts = append(opts,
+			otlptracehttp.WithEndpoint(config.Endpoint),
+			otlptracehttp.WithInsecure(),
+		)
 	}
 
 	return otlptracehttp.New(ctx, opts...)
@@ -181,9 +200,17 @@ func createResource(ctx context.Context, config *JaegerConfig) (*resource.Resour
 
 // createSampler 创建采样器
 func createSampler(config *JaegerConfig) sdktrace.Sampler {
-	// 在开发环境中使用全量采样，生产环境中使用概率采样
+	// 显式配置了采样比例时优先使用
+	if config.SamplingRatio > 0 {
+		if config.SamplingRatio >= 1.0 {
+			return sdktrace.ParentBased(sdktrace.AlwaysSample())
+		}
+		return sdktrace.ParentBased(sdktrace.TraceIDRatioBased(config.SamplingRatio))
+	}
+
+	// 未配置时：在开发环境中使用全量采样，生产环境中使用概率采样
 	if config.Environment == "development" || config.Environment == "dev" {
 		return sdktrace.AlwaysSample()
 	}
-	return sdktrace.TraceIDRatioBased(0.1) // 10%采样率
+	return sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.1)) // 10%采样率
 }
