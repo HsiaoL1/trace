@@ -79,6 +79,23 @@ go test -run '^$' -bench . -benchmem ./...
 
 包含 `BenchmarkLogAggregatorWrite`、`BenchmarkLogAggregatorWriteParallel`、`BenchmarkQueryLogsIndexed`、`BenchmarkQueryLogsFileScan`、`BenchmarkQueryLogsConcurrent100`。
 
+#### 基准测试结果
+
+测试环境：Apple M4 Pro（14 核，macOS arm64），Go 1.26.12，`-benchtime=1s`，2026-12-24 本地实测：
+
+| 基准 | 延迟 (ns/op) | 吞吐 | 内存 (B/op) | 分配 (allocs/op) |
+|------|--------------|------|-------------|------------------|
+| `BenchmarkLogAggregatorWrite` | 3,916 | **255,385 entries/s** | 6,661 | 70 |
+| `BenchmarkLogAggregatorWriteParallel` | 3,924 | **254,826 entries/s** | 6,543 | 70 |
+| `BenchmarkQueryLogsIndexed` | 33,098 | **30,213 queries/s** | 8,472 | 79 |
+| `BenchmarkQueryLogsFileScan` | 3,897,194 | 256.6 queries/s | 2,775,640 | 42,058 |
+| `BenchmarkQueryLogsConcurrent100` | 33,813 | **29,574 queries/s** | 8,499 | 79 |
+
+- 写入基准包含关闭聚合器时的批次刷新与索引落盘，实测写入吞吐约 **25.5 万条/秒**，高于 10,000+ 条/秒目标。
+- 索引查询相对全量文件扫描约快 **118x**，满足 10-100x 目标。
+- 100 并发查询稳定运行，吞吐约 **2.96 万 queries/s**，满足 100+ 并发查询目标。
+- `B/op` 包含索引批量写入的短生命周期分配；在线内存受批缓冲（100 条）与索引队列（256 批）上限约束。
+
 ### 适用场景
 
 - 单服务单天日志量 10G+
