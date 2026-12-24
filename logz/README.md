@@ -71,6 +71,14 @@ go run main.go
 - **并发能力**: 支持 100+ 并发查询
 - **存储效率**: 自动压缩可节省 70%+ 存储空间
 
+### 基准测试
+
+```bash
+go test -run '^$' -bench . -benchmem ./...
+```
+
+包含 `BenchmarkLogAggregatorWrite`、`BenchmarkLogAggregatorWriteParallel`、`BenchmarkQueryLogsIndexed`、`BenchmarkQueryLogsFileScan`、`BenchmarkQueryLogsConcurrent100`。
+
 ### 适用场景
 
 - 单服务单天日志量 10G+

@@ -77,7 +77,7 @@ type LogAggregator struct {
 	bgWG       sync.WaitGroup
 
 	// 索引工作队列
-	indexQueue   chan LogEntry
+	indexQueue   chan []LogEntry
 	indexWorkers int
 	indexWG      sync.WaitGroup
 }
@@ -139,9 +139,11 @@ func NewLogAggregator(outputDir, serviceName string, rotationSize int64, maxBack
 	}
 
 	// 打开索引数据库
+	// 索引是从日志文件派生的数据，日志文件本身也未逐条 fsync，因此关闭 bbolt 每事务 fsync
+	// 以避免索引落盘成为写入吞吐瓶颈（进程异常退出时旧索引条目会被安全跳过）
 	indexDB, err := bbolt.Open(filepath.Join(indexDir, serviceName+".db"), 0600, &bbolt.Options{
 		Timeout: 5 * time.Second,
-		NoSync:  false,
+		NoSync:  true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("打开索引数据库失败: %w", err)
@@ -178,8 +180,8 @@ func NewLogAggregator(outputDir, serviceName string, rotationSize int64, maxBack
 		compressAfter: 24 * time.Hour,
 		ctx:           ctx,
 		cancel:        cancel,
-		indexQueue:    make(chan LogEntry, 1000), // 缓冲队列
-		indexWorkers:  2,                         // 索引工作线程数
+		indexQueue:    make(chan []LogEntry, 256), // 批量索引队列
+		indexWorkers:  2,                          // 索引工作线程数
 	}
 
 	// 初始化聚合文件
@@ -306,6 +308,7 @@ func (la *LogAggregator) flushBatchLocked() error {
 
 	batch := la.batchBuffer
 	la.batchBuffer = make([]LogEntry, 0, la.batchSize)
+	indexEntries := make([]LogEntry, 0, len(batch))
 
 	for i := range batch {
 		entry := batch[i]
@@ -332,17 +335,17 @@ func (la *LogAggregator) flushBatchLocked() error {
 
 		// 更新偏移量
 		la.currentOffset += int64(len(line))
-
-		// 异步添加到索引队列（队列满时跳过，不阻塞写入）
-		select {
-		case la.indexQueue <- entry:
-		default:
-		}
+		indexEntries = append(indexEntries, entry)
 	}
 
 	// 刷新缓冲区
 	if err := la.writer.Flush(); err != nil {
 		return fmt.Errorf("刷新文件缓冲区失败: %w", err)
+	}
+
+	// 整批写入索引队列；队列满时施加背压，避免静默丢弃索引导致按 TraceID 查询漏日志
+	if len(indexEntries) > 0 {
+		la.indexQueue <- indexEntries
 	}
 
 	return nil
@@ -353,8 +356,16 @@ func indexKey(condition, fileID string, offset int64) []byte {
 	return []byte(fmt.Sprintf("%s\x00%s\x00%020d", condition, fileID, offset))
 }
 
-// addToIndex 添加到索引（在工作线程中调用）
+// addToIndex 添加到索引（单条兼容函数）
 func (la *LogAggregator) addToIndex(entry LogEntry) error {
+	return la.addBatchToIndex([]LogEntry{entry})
+}
+
+// addBatchToIndex 批量添加到索引（一次事务写入整批，显著降低 fsync 开销）
+func (la *LogAggregator) addBatchToIndex(entries []LogEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
 	la.indexMutex.RLock()
 	defer la.indexMutex.RUnlock()
 	if la.indexDB == nil {
@@ -362,36 +373,47 @@ func (la *LogAggregator) addToIndex(entry LogEntry) error {
 	}
 
 	return la.indexDB.Update(func(tx *bbolt.Tx) error {
-		value := []byte(fmt.Sprintf("%s:%d", entry.FileID, entry.Offset))
+		buckets := make(map[string]*bbolt.Bucket)
+		getBucket := func(name string) *bbolt.Bucket {
+			if bucket, ok := buckets[name]; ok {
+				return bucket
+			}
+			bucket := tx.Bucket([]byte(name))
+			buckets[name] = bucket
+			return bucket
+		}
 
-		put := func(bucketName, condition string) error {
+		put := func(entry LogEntry, bucketName, condition string) error {
 			if condition == "" {
 				return nil
 			}
-			bucket := tx.Bucket([]byte(bucketName))
+			bucket := getBucket(bucketName)
 			if bucket == nil {
 				return nil
 			}
-			if err := bucket.Put(indexKey(condition, entry.FileID, entry.Offset), value); err != nil {
+			value := fmt.Sprintf("%s:%d", entry.FileID, entry.Offset)
+			if err := bucket.Put(indexKey(condition, entry.FileID, entry.Offset), []byte(value)); err != nil {
 				return fmt.Errorf("添加%s索引失败: %w", bucketName, err)
 			}
 			return nil
 		}
 
-		if err := put("trace_id", entry.TraceID); err != nil {
-			return err
-		}
-		if err := put("span_id", entry.SpanID); err != nil {
-			return err
-		}
-		if err := put("level", strings.ToLower(entry.Level)); err != nil {
-			return err
-		}
-		if err := put("service", entry.Service); err != nil {
-			return err
-		}
-		if err := put("time", entry.Timestamp); err != nil {
-			return err
+		for _, entry := range entries {
+			if err := put(entry, "trace_id", entry.TraceID); err != nil {
+				return err
+			}
+			if err := put(entry, "span_id", entry.SpanID); err != nil {
+				return err
+			}
+			if err := put(entry, "level", strings.ToLower(entry.Level)); err != nil {
+				return err
+			}
+			if err := put(entry, "service", entry.Service); err != nil {
+				return err
+			}
+			if err := put(entry, "time", entry.Timestamp); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -491,8 +513,8 @@ func (la *LogAggregator) startBackgroundTasks() {
 // indexWorker 索引工作线程
 func (la *LogAggregator) indexWorker() {
 	defer la.indexWG.Done()
-	for entry := range la.indexQueue {
-		if err := la.addToIndex(entry); err != nil {
+	for batch := range la.indexQueue {
+		if err := la.addBatchToIndex(batch); err != nil {
 			// 索引失败不影响主流程，只记录错误
 			fmt.Fprintf(os.Stderr, "[索引错误] %v\n", err)
 		}
@@ -938,23 +960,33 @@ func readLogEntry(filepath string, offset int64) (LogEntry, error) {
 	defer file.Close()
 
 	// 定位到指定偏移量
-	_, err = file.Seek(offset, 0)
-	if err != nil {
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return LogEntry{}, err
 	}
 
-	// 读取一行
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), maxLogLineSize)
-	if scanner.Scan() {
-		var entry LogEntry
-		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
-			return LogEntry{}, err
+	// 按需分配小缓冲读取单行，避免每次索引查询分配 4KB Scanner 缓冲
+	limited := io.LimitReader(file, maxLogLineSize+1)
+	reader := bufio.NewReaderSize(limited, 1024)
+	line, readErr := reader.ReadBytes('\n')
+	if len(line) == 0 {
+		if readErr != nil {
+			return LogEntry{}, fmt.Errorf("无法读取日志条目: %w", readErr)
 		}
-		return entry, nil
+		return LogEntry{}, fmt.Errorf("无法读取日志条目")
+	}
+	if readErr != nil && readErr != io.EOF {
+		return LogEntry{}, readErr
 	}
 
-	return LogEntry{}, fmt.Errorf("无法读取日志条目")
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return LogEntry{}, fmt.Errorf("无法读取日志条目")
+	}
+	var entry LogEntry
+	if err := json.Unmarshal(line, &entry); err != nil {
+		return LogEntry{}, err
+	}
+	return entry, nil
 }
 
 // queryWithFileScan 使用文件扫描查询
@@ -1032,7 +1064,7 @@ func queryFile(filePath string, matcher *queryMatcher) ([]LogEntry, error) {
 
 	var entries []LogEntry
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), maxLogLineSize)
+	scanner.Buffer(nil, maxLogLineSize)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -1131,7 +1163,7 @@ func GetLogStats(logDir string) (map[string]any, error) {
 
 // 全局聚合器实例
 var globalAggregator *LogAggregator
-var aggregatorMutex sync.Mutex
+var aggregatorMutex sync.RWMutex
 
 // SetGlobalAggregator 设置全局聚合器
 func SetGlobalAggregator(aggregator *LogAggregator) {
@@ -1142,8 +1174,8 @@ func SetGlobalAggregator(aggregator *LogAggregator) {
 
 // GetGlobalAggregator 获取全局聚合器
 func GetGlobalAggregator() *LogAggregator {
-	aggregatorMutex.Lock()
-	defer aggregatorMutex.Unlock()
+	aggregatorMutex.RLock()
+	defer aggregatorMutex.RUnlock()
 	return globalAggregator
 }
 

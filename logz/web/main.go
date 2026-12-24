@@ -463,9 +463,8 @@ func (ws *WebServer) readFileContent(filePath string, limit, offset int, search 
 		reader = bufio.NewScanner(file)
 	}
 
-	// 设置更大的缓冲区，避免长日志行被截断
-	buf := make([]byte, 0, 64*1024)
-	reader.Buffer(buf, maxLogLineBuffer)
+	// 设置更大的缓冲区，避免长日志行被截断（初始按需分配，避免每请求预占 64KB）
+	reader.Buffer(nil, maxLogLineBuffer)
 
 	var lines []string
 	var total int

@@ -584,7 +584,7 @@ func (api *APIServer) countFileLines(filePath string) (int, error) {
 
 	var count int
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), maxLogLineBuffer)
+	scanner.Buffer(nil, maxLogLineBuffer)
 	for scanner.Scan() {
 		count++
 	}
